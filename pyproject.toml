@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "contentfirewall"
+version = "0.1.0"
+description = "Sentiment analysis of Google News articles using a local Ollama model"
+requires-python = ">=3.10"
+dependencies = [
+    "feedparser",
+    "requests",
+    "trafilatura",
+    "rich",
+    "fastapi",
+    "uvicorn",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "httpx"]
+
+[project.scripts]
+contentfirewall = "contentfirewall.cli:main"
+
+[tool.setuptools]
+packages = ["contentfirewall"]
+
+[tool.setuptools.package-data]
+contentfirewall = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

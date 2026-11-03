@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>News</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>News</h1>
+    <label>Filter <input id="hint" type="text" maxlength="500" placeholder="e.g. mentions a company layoff"></label>
+    <label><input id="use-cache" type="checkbox" checked> Use cache</label>
+    <button id="refresh">Load</button>
+    <span id="status"></span>
+    <div id="stats" class="stats" hidden>
+      <button type="button" class="pill" data-filter="matched" aria-pressed="false">Matched items: <b id="matched">0</b></button>
+      <button type="button" class="pill positive" data-filter="positive" aria-pressed="false">Positive: <b id="count-positive">0</b></button>
+      <button type="button" class="pill neutral" data-filter="neutral" aria-pressed="false">Neutral: <b id="count-neutral">0</b></button>
+      <button type="button" class="pill negative" data-filter="negative" aria-pressed="false">Negative: <b id="count-negative">0</b></button>
+    </div>
+  </header>
+  <main id="articles"></main>
+  <div id="loader" class="loader" hidden role="status" aria-label="Loading articles"><div class="spinner"></div></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
