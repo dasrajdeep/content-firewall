@@ -95,6 +95,7 @@ def test_pipeline_uses_cache(tmp_path):
     ok = {"sentiment": "neutral", "score": 0.0, "rationale": "r", "summary": "s"}
     with patch("contentfirewall.feed.fetch_entries", return_value=entries), \
          patch("contentfirewall.extract.fetch_article", return_value=Article("body", "https://e.com/i.jpg")) as get, \
+            patch("contentfirewall.sentiment.service_available", return_value=True), \
          patch("contentfirewall.sentiment.analyze", return_value=ok):
         list(analyze_feed(cache=cache))
         results = list(analyze_feed(cache=cache))
@@ -110,3 +111,25 @@ def test_cache_expires_failures(tmp_path):
     assert c.get("l") == (True, None)
     with patch("time.time", return_value=__import__("time").time() + cache_mod.MISS_TTL + 1):
         assert c.get("l") == (False, None)
+
+
+def test_feed_url_for_region():
+    assert feed.feed_url_for("in") == "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en"
+    for bad in (None, "", "India", "1N", "é1"):
+        assert feed.feed_url_for(bad) == feed.DEFAULT_FEED_URL
+
+
+def test_web_uses_client_region():
+    with patch("contentfirewall.web.analyze_feed", return_value=iter([])) as af:
+        client = TestClient(create_app())
+        client.get("/api/articles?region=IN")
+        client.get("/api/articles")
+        assert client.get("/api/articles?region=India").status_code == 422
+    assert af.call_args_list[0].args[1].endswith("ceid=IN:en")
+    assert af.call_args_list[1].args[1] == feed.DEFAULT_FEED_URL
+
+
+def test_explicit_feed_url_beats_region():
+    with patch("contentfirewall.web.analyze_feed", return_value=iter([])) as af:
+        TestClient(create_app(feed_url="https://example.com/rss")).get("/api/articles?region=IN")
+    assert af.call_args.args[1] == "https://example.com/rss"

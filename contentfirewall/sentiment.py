@@ -34,12 +34,38 @@ class OllamaError(RuntimeError):
     pass
 
 
+class OllamaUnavailable(OllamaError):
+    pass
+
+
+def service_available(base_url: str = DEFAULT_OLLAMA_URL) -> bool:
+    try:
+        response = requests.get(f"{base_url.rstrip('/')}/api/tags", timeout=3)
+        return response.ok
+    except requests.RequestException:
+        return False
+
+
 def analyze(
     text: str,
     model: str = DEFAULT_MODEL,
     base_url: str = DEFAULT_OLLAMA_URL,
     hint: str | None = None,
+    *,
+    think: bool | None = None,
 ) -> dict:
+    result, _ = analyze_with_timing(text, model, base_url, hint, think=think)
+    return result
+
+
+def analyze_with_timing(
+    text: str,
+    model: str = DEFAULT_MODEL,
+    base_url: str = DEFAULT_OLLAMA_URL,
+    hint: str | None = None,
+    *,
+    think: bool | None = None,
+) -> tuple[dict, float | None]:
     schema, prompt = SCHEMA, PROMPT
     if hint:
         schema = {
@@ -57,17 +83,21 @@ def analyze(
                 "stream": False,
                 "format": schema,
                 "options": {"temperature": 0},
+                **({"think": think} if think is not None else {}),
             },
             timeout=300,
         )
-    except requests.ConnectionError as e:
-        raise OllamaError(f"Cannot reach Ollama at {base_url}. Is it running?") from e
+    except (requests.ConnectionError, requests.Timeout) as e:
+        raise OllamaUnavailable(f"Cannot reach Ollama at {base_url}. Is it running?") from e
     if resp.status_code == 404:
-        raise OllamaError(f"Model '{model}' not found. Run: ollama pull {model}")
+        raise OllamaUnavailable(f"Model '{model}' not found. Run: ollama pull {model}")
     if not resp.ok:
+        if resp.status_code >= 500:
+            raise OllamaUnavailable(f"Ollama error {resp.status_code}: {resp.text[:200]}")
         raise OllamaError(f"Ollama error {resp.status_code}: {resp.text[:200]}")
     try:
-        result = json.loads(resp.json()["message"]["content"])
+        response = resp.json()
+        result = json.loads(response["message"]["content"])
         out = {
             "sentiment": result["sentiment"],
             "score": float(result["score"]),
@@ -76,6 +106,8 @@ def analyze(
         }
         if hint:
             out["matches"] = bool(result["matches"])
-        return out
+        load_ns = response.get("load_duration")
+        load_ms = round(load_ns / 1_000_000, 3) if isinstance(load_ns, int) and not isinstance(load_ns, bool) and load_ns >= 0 else None
+        return out, load_ms
     except (KeyError, ValueError, TypeError) as e:
         raise OllamaError(f"Unexpected response from model: {e}") from e

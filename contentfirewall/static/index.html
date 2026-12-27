@@ -10,9 +10,13 @@
   <header>
     <h1>News</h1>
     <label>Filter <input id="hint" type="text" maxlength="500" placeholder="e.g. mentions a company layoff"></label>
-    <label><input id="use-cache" type="checkbox" checked> Use cache</label>
+    <details class="feed-settings">
+      <summary>Feeds</summary>
+      <div id="feed-options" aria-label="News feeds"></div>
+      <span id="feed-error" role="alert"></span>
+    </details>
     <button id="refresh">Load</button>
-    <span id="status"></span>
+    <span id="status" role="status" aria-live="polite"></span>
     <div id="stats" class="stats" hidden>
       <button type="button" class="pill" data-filter="matched" aria-pressed="false">Matched items: <b id="matched">0</b></button>
       <button type="button" class="pill positive" data-filter="positive" aria-pressed="false">Positive: <b id="count-positive">0</b></button>

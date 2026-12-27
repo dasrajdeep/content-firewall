@@ -18,15 +18,27 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest", "httpx"]
+gemini = ["google-genai>=1.0", "python-dotenv>=1.0"]
+openai = [
+    "openai>=1.68",
+    "python-dotenv>=1.0",
+    "google-cloud-firestore>=2.14",
+    "google-auth>=2.27",
+]
+cloud = [
+    "openai>=1.68",
+    "python-dotenv>=1.0",
+    "google-cloud-firestore>=2.14",
+    "google-auth>=2.27",
+]
+benchmark = ["matplotlib>=3.7"]
 
 [project.scripts]
 contentfirewall = "contentfirewall.cli:main"
+contentfirewall-benchmark = "contentfirewall.benchmark:main"
 
 [tool.setuptools]
 packages = ["contentfirewall"]
-
-[tool.setuptools.package-data]
-contentfirewall = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

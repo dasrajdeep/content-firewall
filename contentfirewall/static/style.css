@@ -4,6 +4,11 @@ h1 { font-size: 1.25rem; margin: 0 auto 0 0; }
 input { width: 4rem; }
 input[type=text] { width: 18rem; }
 input[type=checkbox] { width: auto; }
+.feed-settings { position: relative; }
+.feed-settings summary { cursor: pointer; }
+.feed-settings[open] { z-index: 2; background: #fff; padding: .5rem; border: 1px solid #ddd; }
+#feed-options { display: grid; gap: .35rem; padding: .5rem 0; }
+#feed-error { color: #a32121; font-size: .85rem; }
 .match { font-weight: 700; margin-right: .4rem; }
 .match.yes { color: #2e9e5b; }
 .match.no { color: #d64545; }

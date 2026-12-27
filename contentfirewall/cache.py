@@ -1,6 +1,8 @@
 import sqlite3
 import time
+from threading import Lock
 from pathlib import Path
+from collections.abc import Callable
 
 from .extract import Article
 
@@ -8,6 +10,25 @@ DEFAULT_PATH = Path.home() / ".cache" / "contentfirewall" / "articles.sqlite3"
 TEXT_TTL = 7 * 24 * 3600
 # Failures expire sooner so paywalled or flaky pages get retried.
 MISS_TTL = 3600
+
+
+class SessionArticleCache:
+    def __init__(self):
+        self._articles: dict[str, Article | None] = {}
+        self._locks: dict[str, Lock] = {}
+        self._guard = Lock()
+
+    def get_or_fetch(self, link: str, fetch: Callable[[str], Article | None]) -> tuple[bool, Article | None]:
+        with self._guard:
+            lock = self._locks.setdefault(link, Lock())
+        with lock:
+            with self._guard:
+                if link in self._articles:
+                    return True, self._articles[link]
+            article = fetch(link)
+            with self._guard:
+                self._articles[link] = article
+            return False, article
 
 
 class ArticleCache:

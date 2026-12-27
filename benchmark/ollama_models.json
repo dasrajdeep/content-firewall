@@ -1,0 +1,8 @@
+{
+  "models": [
+    "gemma4:12b",
+    "gemma4:e4b",
+    "llama3.2:3b",
+    "phi4:latest"
+  ]
+}

@@ -5,30 +5,31 @@ from rich.console import Console
 from rich.table import Table
 
 from . import feed, sentiment
-from .cache import ArticleCache
-from .pipeline import analyze_feed
+from .cache import SessionArticleCache
+from .pipeline import analyze_feed, select_provider
 
 COLORS = {"positive": "green", "neutral": "yellow", "negative": "red"}
 
 
 def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--limit", type=int, default=10)
-    p.add_argument("--model", default=sentiment.DEFAULT_MODEL)
+    p.add_argument("--provider", choices=("ollama", "gemini", "openai"), default="ollama")
+    p.add_argument("--model", help="model name; defaults depend on the provider")
     p.add_argument("--ollama-url", default=sentiment.DEFAULT_OLLAMA_URL)
-    p.add_argument("--feed-url", default=feed.DEFAULT_FEED_URL)
+    p.add_argument("--feed-url", default=None, help="explicit feed URL; overrides --region and client region")
+    p.add_argument("--region", help="two-letter country code for the Google News edition (console mode)")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="contentfirewall")
     _common(parser)
     parser.add_argument("--out", default="results.json")
-    parser.add_argument("--no-cache", action="store_true", help="don't read or write the article cache")
     sub = parser.add_subparsers(dest="command")
     serve = sub.add_parser("serve", help="start the web UI")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
     args = parser.parse_args(argv)
-    cache = None if args.no_cache else ArticleCache()
+    cache = SessionArticleCache()
 
     if args.command == "serve":
         import uvicorn
@@ -36,12 +37,13 @@ def main(argv: list[str] | None = None) -> int:
         from .web import create_app
 
         uvicorn.run(
-            create_app(args.model, args.ollama_url, args.feed_url, cache),
+            create_app(args.model, args.ollama_url, args.feed_url, cache, provider=args.provider),
             host=args.host,
             port=args.port,
         )
         return 0
 
+    provider, model = select_provider(args.provider, args.model, args.ollama_url)
     console = Console()
     table = Table(show_lines=True)
     for col in ("Title", "Sentiment", "Score", "Rationale", "Fetch", "LLM"):
@@ -49,7 +51,10 @@ def main(argv: list[str] | None = None) -> int:
     results = []
     with console.status("Analyzing articles..."):
         try:
-            for r in analyze_feed(args.limit, args.feed_url, args.model, args.ollama_url, None, cache):
+            for r in analyze_feed(
+                args.limit, args.feed_url or feed.feed_url_for(args.region), model, args.ollama_url, None, cache,
+                provider=provider,
+            ):
                 results.append(r)
                 s = r["sentiment"]
                 table.add_row(

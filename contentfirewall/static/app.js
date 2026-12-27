@@ -4,6 +4,45 @@ const button = document.getElementById("refresh");
 const hintInput = document.getElementById("hint");
 const stats = document.getElementById("stats");
 const matchedEl = document.getElementById("matched");
+const feedOptions = document.getElementById("feed-options");
+const feedError = document.getElementById("feed-error");
+let selectedFeeds = null;
+
+async function loadFeedOptions() {
+  try {
+    const response = await fetch("/api/feeds");
+    if (!response.ok) throw new Error("Unable to load feeds");
+    const catalog = await response.json();
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem("news-feeds")); } catch { saved = null; }
+    const valid = new Set(catalog.feeds.map((item) => item.id));
+    selectedFeeds = Array.isArray(saved) ? saved.filter((id) => valid.has(id)) : catalog.default;
+    if (!selectedFeeds.length) selectedFeeds = catalog.default;
+    feedOptions.replaceChildren();
+    for (const item of catalog.feeds) {
+      const label = el("label");
+      const checkbox = el("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = selectedFeeds.includes(item.id);
+      checkbox.addEventListener("change", () => {
+        const next = Array.from(feedOptions.querySelectorAll("input:checked"), (input) => input.value);
+        if (!next.length) {
+          checkbox.checked = true;
+          feedError.textContent = "Select at least one feed.";
+          return;
+        }
+        feedError.textContent = "";
+        selectedFeeds = next;
+        try { localStorage.setItem("news-feeds", JSON.stringify(next)); } catch {}
+      });
+      checkbox.value = item.id;
+      label.append(checkbox, document.createTextNode(` ${item.name}`));
+      feedOptions.append(label);
+    }
+  } catch {
+    feedError.textContent = "Unable to load feed settings.";
+  }
+}
 
 const SENTIMENTS = ["positive", "neutral", "negative"];
 let counts;
@@ -106,6 +145,19 @@ function render(r, filtered) {
 }
 
 const PAGE_SIZE = 10;
+
+// Locale region (e.g. IN from en-IN) stands in for location; no geolocation permission needed.
+function clientRegion() {
+  for (const tag of navigator.languages || [navigator.language]) {
+    try {
+      const region = new Intl.Locale(tag).region;
+      if (region && /^[A-Za-z]{2}$/.test(region)) return region;
+    } catch {
+      // Ignore malformed tags.
+    }
+  }
+  return null;
+}
 const loader = document.getElementById("loader");
 let session = null;
 let sentinelVisible = false;
@@ -119,8 +171,16 @@ async function loadPage() {
   try {
     const params = new URLSearchParams({ limit: PAGE_SIZE, offset: s.offset });
     if (s.hint) params.set("hint", s.hint);
-    if (!s.useCache) params.set("use_cache", "false");
+    if (s.feeds) params.set("feeds", s.feeds.join(","));
+    const region = clientRegion();
+    if (region) params.set("region", region);
     const resp = await fetch(`/api/articles?${params}`, { signal: s.abort.signal });
+    if (!resp.ok) {
+      let detail;
+      try { detail = (await resp.json()).detail; } catch {}
+      throw new Error(typeof detail === "string" ? detail : `Server returned HTTP ${resp.status}`);
+    }
+    if (!resp.body) throw new Error("Server returned no response stream");
     const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
     let buf = "";
     for (;;) {
@@ -143,7 +203,10 @@ async function loadPage() {
       }
     }
     s.offset += PAGE_SIZE;
-    if (received < PAGE_SIZE) s.done = true;
+    if (received < PAGE_SIZE) {
+      s.done = true;
+      if (!s.seen.size) status.textContent = "No articles found.";
+    }
   } catch (e) {
     if (e.name === "AbortError") return;
     s.done = true;
@@ -166,8 +229,8 @@ function start() {
   session = {
     offset: 0,
     hint,
+    feeds: selectedFeeds ? [...selectedFeeds] : null,
     filtered: Boolean(hint),
-    useCache: document.getElementById("use-cache").checked,
     seen: new Set(),
     abort: new AbortController(),
     loading: false,
@@ -189,6 +252,7 @@ new IntersectionObserver(
 ).observe(sentinel);
 
 button.addEventListener("click", start);
+loadFeedOptions();
 const activeFilters = new Set();
 
 // Matched is ANDed with the selected sentiments, which are ORed together.

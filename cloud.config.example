@@ -1,0 +1,29 @@
+# Local Google Cloud configuration (copy to cloud.config; cloud.config is gitignored)
+# Process environment variables override values defined here.
+
+# Google Cloud Project ID (leave blank to use active `gcloud config get-value project`)
+GCP_PROJECT=
+GCP_REGION=us-central1
+CLOUD_RUN_SERVICE_NAME=contentfirewall
+
+# Deployed Cloud Run URL used by the Android app and test_deployed_service.py
+CLOUD_RUN_BASE_URL=https://your-service.run.app
+
+# Google OAuth 2.0 Web Client ID (semicolon-separated if multiple for backend verification)
+GOOGLE_CLIENT_ID=your-web-client-id.apps.googleusercontent.com
+
+# Comma-separated list of authorized user email addresses
+ALLOWED_USERS=you@example.com
+
+# Cloud Firestore database ID
+FIRESTORE_DATABASE=(default)
+
+# Google Cloud Secret Manager secret name holding OPENAI_API_KEY
+OPENAI_SECRET_NAME=openai-api-key
+
+# Cloud Run runtime settings (optional)
+PROVIDER=openai
+CLOUD_RUN_MEMORY=512Mi
+CLOUD_RUN_CPU=1
+CLOUD_RUN_MIN_INSTANCES=0
+CLOUD_RUN_MAX_INSTANCES=5

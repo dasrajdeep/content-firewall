@@ -1,0 +1,9 @@
+https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml
+https://feeds.content.dowjones.io/public/rss/RSSUSnews
+https://www.theatlantic.com/feed/all/
+
+https://www.cbsnews.com/feeds/rss/main.rss
+https://feeds.nbcnews.com/nbcnews/public/news
+https://www.vox.com/rss/index.xml
+https://feeds.businessinsider.com/custom/all
+https://www.newyorker.com/feed/rss
