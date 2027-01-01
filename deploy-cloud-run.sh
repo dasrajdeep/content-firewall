@@ -34,6 +34,9 @@ fi
 PROJECT_ID="${GCP_PROJECT:-$(gcloud config get-value project 2>/dev/null || echo '')}"
 REGION="${GCP_REGION:-us-central1}"
 SERVICE_NAME="${CLOUD_RUN_SERVICE_NAME:-contentfirewall}"
+ALERTS_SERVICE_NAME="${ALERTS_SERVICE_NAME:-contentfirewall-alerts}"
+ALERTS_SERVICE_URL="${ALERTS_SERVICE_URL:-}"
+CLOUD_TASKS_QUEUE="${CLOUD_TASKS_QUEUE:-contentfirewall-alerts-queue}"
 CLIENT_ID="${GOOGLE_CLIENT_ID:-}"
 ALLOWED_USERS="${ALLOWED_USERS:-}"
 FIRESTORE_DATABASE="${FIRESTORE_DATABASE:-}"
@@ -84,7 +87,29 @@ fi
 
 # 3. Deploy to Cloud Run
 echo "==> Building and deploying Cloud Run service..."
-ENV_VARS="^@^PROVIDER=$PROVIDER@GCP_PROJECT=$PROJECT_ID@FIRESTORE_DATABASE=$FIRESTORE_DATABASE@ALLOWED_USERS=$ALLOWED_USERS@GOOGLE_CLIENT_ID=$CLIENT_ID"
+if [[ -z "$ALERTS_SERVICE_URL" ]]; then
+  ALERTS_SERVICE_URL="$(gcloud run services describe "$ALERTS_SERVICE_NAME" --project="$PROJECT_ID" --region="$REGION" --format='value(status.url)' 2>/dev/null || echo '')"
+fi
+PROJECT_NUM="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
+SA_EMAIL="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
+ENV_FILE="$(mktemp)"
+trap 'rm -f "$ENV_FILE"' EXIT
+cat > "$ENV_FILE" <<EOF
+APP_MODULE: 'contentfirewall.web:app'
+PROVIDER: '${PROVIDER}'
+GCP_PROJECT: '${PROJECT_ID}'
+FIRESTORE_DATABASE: '${FIRESTORE_DATABASE}'
+ALLOWED_USERS: '${ALLOWED_USERS}'
+GOOGLE_CLIENT_ID: '${CLIENT_ID}'
+EOF
+if [[ -n "$ALERTS_SERVICE_URL" ]]; then
+  cat >> "$ENV_FILE" <<EOF
+ALERTS_SERVICE_URL: '${ALERTS_SERVICE_URL}'
+CLOUD_TASKS_QUEUE: '${CLOUD_TASKS_QUEUE}'
+CLOUD_TASKS_LOCATION: '${REGION}'
+CLOUD_TASKS_SERVICE_ACCOUNT: '${SA_EMAIL}'
+EOF
+fi
 gcloud run deploy "$SERVICE_NAME" \
   --source . \
   --project="$PROJECT_ID" \
@@ -92,7 +117,7 @@ gcloud run deploy "$SERVICE_NAME" \
   --platform managed \
   --allow-unauthenticated \
   --set-secrets="OPENAI_API_KEY=${OPENAI_SECRET_NAME}:latest" \
-  --set-env-vars="$ENV_VARS" \
+  --env-vars-file="$ENV_FILE" \
   --memory="$MEMORY" \
   --cpu="$CPU" \
   --min-instances="$MIN_INSTANCES" \

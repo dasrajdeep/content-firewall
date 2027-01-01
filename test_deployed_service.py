@@ -83,38 +83,52 @@ def main():
 
     print(f"\n{Colors.BOLD}=== Testing Live Service: {base_url} ==={Colors.RESET}\n")
 
-    # 1. Health check
-    log_info("Testing health check (GET /)...")
-    status, _, body = http_request(f"{base_url}/")
-    if status == 200 and "contentfirewall-api" in body:
-        log_pass("Root health endpoint responded 200 OK")
-    else:
-        log_fail(f"Health check failed (HTTP {status}): {body}")
-        failures += 1
+    # 1. All routes must reject unauthenticated requests
+    for path in ("/", "/api/feeds", "/api/preferences", "/api/alerts", "/api/articles?limit=1"):
+        log_info(f"Testing unauthenticated protection on {path} (must be 401)...")
+        status, _, _ = http_request(f"{base_url}{path}")
+        if status == 401:
+            log_pass(f"{path} correctly rejected unauthenticated request with 401 Unauthorized")
+        else:
+            log_fail(f"{path} returned unexpected HTTP {status} (expected 401)")
+            failures += 1
 
-    # 2. Unauthenticated requests must return 401
-    log_info("Testing unauthenticated protection on /api/feeds (must be 401)...")
-    status, _, _ = http_request(f"{base_url}/api/feeds")
-    if status == 401:
-        log_pass("/api/feeds correctly rejected unauthenticated request with 401 Unauthorized")
-    else:
-        log_fail(f"/api/feeds returned unexpected HTTP {status} (expected 401)")
-        failures += 1
+    # 2. Swagger/OpenAPI schema endpoints must be disabled (404)
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        log_info(f"Testing disabled docs endpoint {path} (must be 404)...")
+        status, _, _ = http_request(f"{base_url}{path}")
+        if status == 404:
+            log_pass(f"{path} is disabled (404 Not Found)")
+        else:
+            log_fail(f"{path} returned unexpected HTTP {status} (expected 404)")
+            failures += 1
 
-    log_info("Testing unauthenticated protection on /api/articles (must be 401)...")
-    status, _, _ = http_request(f"{base_url}/api/articles?limit=1")
-    if status == 401:
-        log_pass("/api/articles correctly rejected unauthenticated request with 401 Unauthorized")
-    else:
-        log_fail(f"/api/articles returned unexpected HTTP {status} (expected 401)")
-        failures += 1
+    # 3. Alerts worker must reject unauthenticated requests at Cloud Run IAM (403)
+    alerts_url = (get_cloud_config("ALERTS_SERVICE_URL") or "").strip().rstrip("/")
+    if alerts_url:
+        log_info(f"Testing Cloud Run IAM protection on alerts worker {alerts_url}/ (must be 403)...")
+        status, _, _ = http_request(f"{alerts_url}/")
+        if status == 403:
+            log_pass("Alerts worker correctly rejected unauthenticated request with 403 Forbidden")
+        else:
+            log_fail(f"Alerts worker returned unexpected HTTP {status} (expected 403)")
+            failures += 1
 
     if not token:
-        log_warn("\nNo --token provided. Skipping authenticated tests (feeds, preferences, article streaming).")
+        log_warn("\nNo --token provided. Skipping authenticated tests (health, feeds, preferences, article streaming).")
         log_info("To run full tests: python test_deployed_service.py --url <URL> --token <GOOGLE_ID_TOKEN>")
         sys.exit(failures)
 
     auth_headers = {"Authorization": f"Bearer {token}"}
+
+    # Authenticated health check
+    log_info("Testing authenticated health check (GET /)...")
+    status, _, body = http_request(f"{base_url}/", headers=auth_headers)
+    if status == 200 and "contentfirewall-api" in body:
+        log_pass("Authenticated root health endpoint responded 200 OK")
+    else:
+        log_fail(f"Authenticated health check failed (HTTP {status}): {body}")
+        failures += 1
 
     # 3. Authenticated feeds catalog
     log_info("Testing authenticated feeds catalog (GET /api/feeds)...")

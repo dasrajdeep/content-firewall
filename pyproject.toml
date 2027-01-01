@@ -23,12 +23,14 @@ openai = [
     "openai>=1.68",
     "python-dotenv>=1.0",
     "google-cloud-firestore>=2.14",
+    "google-cloud-tasks>=2.16",
     "google-auth>=2.27",
 ]
 cloud = [
     "openai>=1.68",
     "python-dotenv>=1.0",
     "google-cloud-firestore>=2.14",
+    "google-cloud-tasks>=2.16",
     "google-auth>=2.27",
 ]
 benchmark = ["matplotlib>=3.7"]

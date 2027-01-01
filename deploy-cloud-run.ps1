@@ -57,6 +57,9 @@ $PROJECT_NUM = $PROJECT_INFO.projectNumber
 
 $REGION = Get-ConfigValue "GCP_REGION" "us-central1"
 $SERVICE_NAME = Get-ConfigValue "CLOUD_RUN_SERVICE_NAME" "contentfirewall"
+$ALERTS_SERVICE_NAME = Get-ConfigValue "ALERTS_SERVICE_NAME" "contentfirewall-alerts"
+$ALERTS_SERVICE_URL = Get-ConfigValue "ALERTS_SERVICE_URL"
+$CLOUD_TASKS_QUEUE = Get-ConfigValue "CLOUD_TASKS_QUEUE" "contentfirewall-alerts-queue"
 $CLIENT_ID = Get-ConfigValue "GOOGLE_CLIENT_ID"
 $ALLOWED_USERS = Get-ConfigValue "ALLOWED_USERS"
 $FIRESTORE_DATABASE = Get-ConfigValue "FIRESTORE_DATABASE"
@@ -66,6 +69,16 @@ $MEMORY = Get-ConfigValue "CLOUD_RUN_MEMORY" "512Mi"
 $CPU = Get-ConfigValue "CLOUD_RUN_CPU" "1"
 $MIN_INSTANCES = Get-ConfigValue "CLOUD_RUN_MIN_INSTANCES" "0"
 $MAX_INSTANCES = Get-ConfigValue "CLOUD_RUN_MAX_INSTANCES" "5"
+
+if (-not $ALERTS_SERVICE_URL) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $detectedAlertsUrl = (gcloud run services describe $ALERTS_SERVICE_NAME --project=$PROJECT_ID --region=$REGION --format="value(status.url)" 2>$null)
+    $ErrorActionPreference = $prevPref
+    if ($detectedAlertsUrl) {
+        $ALERTS_SERVICE_URL = $detectedAlertsUrl.Trim()
+    }
+}
 
 $Missing = @()
 if (-not $CLIENT_ID) { $Missing += "GOOGLE_CLIENT_ID" }
@@ -108,19 +121,50 @@ Write-Host "    Access confirmed for $SERVICE_ACCOUNT" -ForegroundColor Green
 
 # 3. Deploy to Cloud Run
 Write-Host "`n==> Building and deploying Cloud Run service..." -ForegroundColor Cyan
-$ENV_VARS = "^@^PROVIDER=$PROVIDER@GCP_PROJECT=$PROJECT_ID@FIRESTORE_DATABASE=$FIRESTORE_DATABASE@ALLOWED_USERS=$ALLOWED_USERS@GOOGLE_CLIENT_ID=$CLIENT_ID"
-gcloud run deploy $SERVICE_NAME `
-    --source . `
-    --project=$PROJECT_ID `
-    --region=$REGION `
-    --platform managed `
-    --allow-unauthenticated `
-    --set-secrets="OPENAI_API_KEY=${OPENAI_SECRET_NAME}:latest" `
-    --set-env-vars="$ENV_VARS" `
-    --memory $MEMORY `
-    --cpu $CPU `
-    --min-instances $MIN_INSTANCES `
-    --max-instances $MAX_INSTANCES
+$SA_EMAIL = "${PROJECT_NUM}-compute@developer.gserviceaccount.com"
+$EnvMap = [ordered]@{
+    APP_MODULE         = "contentfirewall.web:app"
+    PROVIDER           = $PROVIDER
+    GCP_PROJECT        = $PROJECT_ID
+    FIRESTORE_DATABASE = $FIRESTORE_DATABASE
+    ALLOWED_USERS      = $ALLOWED_USERS
+    GOOGLE_CLIENT_ID   = $CLIENT_ID
+}
+if ($ALERTS_SERVICE_URL) {
+    $EnvMap["ALERTS_SERVICE_URL"] = $ALERTS_SERVICE_URL
+    $EnvMap["CLOUD_TASKS_QUEUE"] = $CLOUD_TASKS_QUEUE
+    $EnvMap["CLOUD_TASKS_LOCATION"] = $REGION
+    $EnvMap["CLOUD_TASKS_SERVICE_ACCOUNT"] = $SA_EMAIL
+    Write-Host "    Alerts Worker:  $ALERTS_SERVICE_URL (queue: $CLOUD_TASKS_QUEUE)" -ForegroundColor Green
+}
+
+$EnvFile = Join-Path ([System.IO.Path]::GetTempPath()) ("contentfirewall-env-" + [Guid]::NewGuid().ToString("N") + ".yaml")
+$YamlLines = foreach ($entry in $EnvMap.GetEnumerator()) {
+    $escaped = ($entry.Value -replace "'", "''")
+    "$($entry.Key): '$escaped'"
+}
+Set-Content -Path $EnvFile -Value $YamlLines -Encoding UTF8
+
+try {
+    gcloud run deploy $SERVICE_NAME `
+        --source . `
+        --project=$PROJECT_ID `
+        --region=$REGION `
+        --platform managed `
+        --allow-unauthenticated `
+        --set-secrets="OPENAI_API_KEY=${OPENAI_SECRET_NAME}:latest" `
+        --env-vars-file="$EnvFile" `
+        --memory $MEMORY `
+        --cpu $CPU `
+        --min-instances $MIN_INSTANCES `
+        --max-instances $MAX_INSTANCES
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "gcloud run deploy failed with exit code $LASTEXITCODE"
+        exit $LASTEXITCODE
+    }
+} finally {
+    Remove-Item -Path $EnvFile -ErrorAction SilentlyContinue
+}
 
 # 4. Output Service URL
 $URL = (gcloud run services describe $SERVICE_NAME --project=$PROJECT_ID --region=$REGION --format="value(status.url)" 2>$null)

@@ -9,12 +9,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.boilerplate.contentfirewall.data.AlertItem
 import com.boilerplate.contentfirewall.data.Article
+import com.boilerplate.contentfirewall.data.CustomFeed
 import com.boilerplate.contentfirewall.data.FeedApi
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 
 private const val DEFAULT_BATCH_SIZE = 5
 const val DEFAULT_BASE_URL = BuildConfig.DEFAULT_BASE_URL
@@ -34,9 +39,15 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var selectedFeeds by mutableStateOf(prefs.getStringSet("selectedFeeds", null)?.toSet())
         private set
+    var customFeeds by mutableStateOf(FeedApi.decodeCustomFeeds(prefs.getString("customFeedsJson", null)))
+        private set
     var personalizationEnabled by mutableStateOf(prefs.getBoolean("personalizationEnabled", false))
         private set
     var personalizationPrompt by mutableStateOf(prefs.getString("personalizationPrompt", "") ?: "")
+        private set
+    var alertsEnabled by mutableStateOf(prefs.getBoolean("alertsEnabled", false))
+        private set
+    var alertPrompt by mutableStateOf(prefs.getString("alertPrompt", "") ?: "")
         private set
     var userEmail by mutableStateOf(prefs.getString("userEmail", null))
         private set
@@ -49,6 +60,11 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
 
     val articles = mutableStateListOf<Article>()
     val activeFilters = mutableStateListOf<String>()
+    val alerts = mutableStateListOf<AlertItem>()
+    var unreadAlertCount by mutableIntStateOf(0)
+        private set
+    var alertsLoading by mutableStateOf(false)
+        private set
 
     var started by mutableStateOf(false)
         private set
@@ -84,15 +100,24 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         newFeeds: Set<String>?,
         newPersonalizationEnabled: Boolean,
         newPersonalizationPrompt: String,
+        newAlertsEnabled: Boolean = alertsEnabled,
+        newAlertPrompt: String = alertPrompt,
+        newCustomFeeds: List<CustomFeed> = customFeeds,
     ): Boolean {
         val clampedBatchSize = newBatchSize.coerceIn(1, 50)
+        val trimmedAlertPrompt = newAlertPrompt.trim()
+        val normalizedCustomFeeds = newCustomFeeds.distinctBy { it.url.trim() }.take(25)
+        val normalizedFeeds = (newFeeds.orEmpty() + "google").toSet()
         batchSize = clampedBatchSize
         loadOnStart = newLoadOnStart
         showDiagnostics = newShowDiagnostics
         debugMode = newDebugMode
-        selectedFeeds = newFeeds?.toSet()
+        selectedFeeds = normalizedFeeds
+        customFeeds = normalizedCustomFeeds
         personalizationEnabled = newPersonalizationEnabled
         personalizationPrompt = newPersonalizationPrompt.trim()
+        alertsEnabled = newAlertsEnabled
+        alertPrompt = trimmedAlertPrompt
         prefs.edit()
             .remove("baseUrl")
             .putInt("batchSize", clampedBatchSize)
@@ -100,31 +125,120 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             .putBoolean("loadOnStart", newLoadOnStart)
             .putBoolean("showDiagnostics", newShowDiagnostics)
             .putBoolean("debugMode", newDebugMode)
-            .putStringSet("selectedFeeds", newFeeds)
+            .putStringSet("selectedFeeds", normalizedFeeds)
+            .putString("customFeedsJson", FeedApi.encodeCustomFeeds(normalizedCustomFeeds))
             .putBoolean("personalizationEnabled", newPersonalizationEnabled)
             .putString("personalizationPrompt", personalizationPrompt)
+            .putBoolean("alertsEnabled", newAlertsEnabled)
+            .putString("alertPrompt", trimmedAlertPrompt)
             .apply()
 
         // Sync with Firestore in background if logged in
         if (!userIdToken.isNullOrBlank()) {
             val token = userIdToken
+            val region = clientRegion()
             viewModelScope.launch {
+                // Ensure FCM device token is registered before PUT /api/preferences triggers alert evaluation
+                if (newAlertsEnabled) {
+                    registerCurrentFcmToken(token)
+                }
                 FeedApi.savePreferences(
                     baseUrl = baseUrl,
                     idToken = token,
                     prefs = com.boilerplate.contentfirewall.data.UserPreferences(
                         personalizationEnabled = newPersonalizationEnabled,
                         personalizationPrompt = newPersonalizationPrompt.trim(),
-                        selectedFeeds = newFeeds,
+                        selectedFeeds = normalizedFeeds,
                         batchSize = clampedBatchSize,
                         loadOnStart = newLoadOnStart,
                         showDiagnostics = newShowDiagnostics,
                         debugMode = newDebugMode,
+                        alertsEnabled = newAlertsEnabled,
+                        alertPrompt = trimmedAlertPrompt,
+                        region = region,
+                        customFeeds = normalizedCustomFeeds,
                     ),
                 )
             }
         }
         return true
+    }
+
+    private suspend fun fetchFirebaseMessagingToken(): String? = suspendCancellableCoroutine { cont ->
+        try {
+            FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+                if (!cont.isActive) return@addOnCompleteListener
+                if (task.isSuccessful) {
+                    cont.resume(task.result)
+                } else {
+                    cont.resume(prefs.getString("fcmToken", null))
+                }
+            }
+        } catch (_: Exception) {
+            if (cont.isActive) cont.resume(prefs.getString("fcmToken", null))
+        }
+    }
+
+    private suspend fun registerCurrentFcmToken(idToken: String?) {
+        if (idToken.isNullOrBlank()) return
+        val fcmToken = fetchFirebaseMessagingToken()?.takeIf { it.isNotBlank() } ?: return
+        prefs.edit().putString("fcmToken", fcmToken).apply()
+        FeedApi.registerFcmToken(baseUrl, idToken, fcmToken)
+    }
+
+    fun syncFcmToken() {
+        val token = userIdToken
+        if (token.isNullOrBlank()) return
+        viewModelScope.launch {
+            registerCurrentFcmToken(token)
+        }
+    }
+
+    fun refreshAlerts() {
+        val token = userIdToken
+        if (token.isNullOrBlank() || alertsLoading) return
+        alertsLoading = true
+        viewModelScope.launch {
+            try {
+                val res = FeedApi.fetchAlerts(baseUrl, token)
+                if (res != null) {
+                    alerts.clear()
+                    alerts.addAll(res.alerts)
+                    unreadAlertCount = res.unreadCount
+                }
+            } finally {
+                alertsLoading = false
+            }
+        }
+    }
+
+    fun markAlertRead(alertId: String) {
+        val idx = alerts.indexOfFirst { it.id == alertId }
+        if (idx >= 0 && !alerts[idx].read) {
+            alerts[idx] = alerts[idx].copy(read = true)
+            unreadAlertCount = alerts.count { !it.read }
+        }
+        val token = userIdToken
+        if (!token.isNullOrBlank()) {
+            viewModelScope.launch {
+                FeedApi.markAlertRead(baseUrl, token, alertId)
+            }
+        }
+    }
+
+    fun markAllAlertsRead() {
+        for (i in alerts.indices) {
+            if (!alerts[i].read) {
+                alerts[i] = alerts[i].copy(read = true)
+            }
+        }
+        unreadAlertCount = 0
+        val token = userIdToken
+        if (!token.isNullOrBlank()) {
+            viewModelScope.launch {
+                FeedApi.markAllAlertsRead(baseUrl, token)
+            }
+        }
     }
 
     fun onSignedIn(email: String, displayName: String?, idToken: String? = null) {
@@ -138,13 +252,17 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             .putString("userIdToken", idToken)
             .apply()
 
-        // Fetch cloud preferences from Firestore
+        // Fetch cloud preferences from Firestore & register FCM device token
         if (!idToken.isNullOrBlank()) {
             viewModelScope.launch {
+                registerCurrentFcmToken(idToken)
                 val cloudPrefs = FeedApi.fetchPreferences(baseUrl, idToken)
                 if (cloudPrefs != null) {
                     personalizationEnabled = cloudPrefs.personalizationEnabled
                     personalizationPrompt = cloudPrefs.personalizationPrompt
+                    alertsEnabled = cloudPrefs.alertsEnabled
+                    alertPrompt = cloudPrefs.alertPrompt
+                    customFeeds = cloudPrefs.customFeeds
                     batchSize = cloudPrefs.batchSize
                     loadOnStart = cloudPrefs.loadOnStart
                     showDiagnostics = cloudPrefs.showDiagnostics
@@ -155,12 +273,16 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
                     prefs.edit()
                         .putBoolean("personalizationEnabled", cloudPrefs.personalizationEnabled)
                         .putString("personalizationPrompt", cloudPrefs.personalizationPrompt)
+                        .putBoolean("alertsEnabled", cloudPrefs.alertsEnabled)
+                        .putString("alertPrompt", cloudPrefs.alertPrompt)
+                        .putString("customFeedsJson", FeedApi.encodeCustomFeeds(cloudPrefs.customFeeds))
                         .putInt("batchSize", cloudPrefs.batchSize)
                         .putBoolean("loadOnStart", cloudPrefs.loadOnStart)
                         .putBoolean("showDiagnostics", cloudPrefs.showDiagnostics)
                         .putBoolean("debugMode", cloudPrefs.debugMode)
                         .apply()
                 }
+                refreshAlerts()
                 if (loadOnStart) {
                     load()
                 }
@@ -171,12 +293,17 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onSignedOut(context: Context) {
+        val previousIdToken = userIdToken
+        val previousFcmToken = prefs.getString("fcmToken", null)
         userEmail = null
         userDisplayName = null
         userIdToken = null
         authError = null
         job?.cancel()
         articles.clear()
+        alerts.clear()
+        customFeeds = emptyList()
+        unreadAlertCount = 0
         seen.clear()
         started = false
         loading = false
@@ -186,8 +313,12 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             .remove("userEmail")
             .remove("userDisplayName")
             .remove("userIdToken")
+            .remove("customFeedsJson")
             .apply()
         viewModelScope.launch {
+            if (!previousIdToken.isNullOrBlank() && !previousFcmToken.isNullOrBlank()) {
+                FeedApi.unregisterFcmToken(baseUrl, previousIdToken, previousFcmToken)
+            }
             com.boilerplate.contentfirewall.auth.GoogleAuthManager.signOut(context)
         }
     }

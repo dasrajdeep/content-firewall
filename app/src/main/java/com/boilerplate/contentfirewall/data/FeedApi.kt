@@ -4,14 +4,27 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
-data class FeedOption(val id: String, val name: String)
+data class CustomFeed(
+    val id: String,
+    val name: String,
+    val url: String,
+)
+
+data class FeedOption(
+    val id: String,
+    val name: String,
+    val url: String? = null,
+    val isCustom: Boolean = false,
+)
 data class FeedCatalog(val feeds: List<FeedOption>, val defaults: Set<String>)
 
 data class UserPreferences(
@@ -22,9 +35,125 @@ data class UserPreferences(
     val loadOnStart: Boolean,
     val showDiagnostics: Boolean,
     val debugMode: Boolean,
+    val alertsEnabled: Boolean = false,
+    val alertPrompt: String = "",
+    val region: String? = null,
+    val customFeeds: List<CustomFeed> = emptyList(),
+)
+
+data class AlertItem(
+    val id: String,
+    val title: String,
+    val link: String,
+    val source: String,
+    val published: String,
+    val summary: String?,
+    val sentiment: String?,
+    val score: Double?,
+    val prompt: String,
+    val createdAt: String,
+    val read: Boolean,
+)
+
+data class AlertsResponse(
+    val alerts: List<AlertItem>,
+    val unreadCount: Int,
 )
 
 object FeedApi {
+    fun customFeedIdFor(url: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(url.trim().toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        return "custom_${hex.take(12)}"
+    }
+
+    internal fun encodeCustomFeeds(feeds: List<CustomFeed>): String {
+        val arr = JSONArray()
+        for (feed in feeds) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", feed.id)
+                    put("name", feed.name)
+                    put("url", feed.url)
+                },
+            )
+        }
+        return arr.toString()
+    }
+
+    internal fun decodeCustomFeeds(rawJson: String?): List<CustomFeed> {
+        if (rawJson.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(rawJson)
+            parseCustomFeedsArray(arr)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun parseCustomFeedsArray(arr: JSONArray?): List<CustomFeed> {
+        if (arr == null) return emptyList()
+        val result = mutableListOf<CustomFeed>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val url = obj.optString("url").trim()
+            if (url.isEmpty()) continue
+            val id = obj.optString("id").trim().ifEmpty { customFeedIdFor(url) }
+            val name = obj.optString("name").trim().ifEmpty { url }
+            result.add(CustomFeed(id = id, name = name, url = url))
+        }
+        return result
+    }
+
+    internal fun parsePreferences(json: JSONObject): UserPreferences {
+        val feedsJson = json.optJSONArray("selectedFeeds")
+        val feeds = if (feedsJson != null) {
+            (0 until feedsJson.length()).map { feedsJson.getString(it) }.toSet()
+        } else {
+            null
+        }
+        val regionVal = if (json.isNull("region")) null else json.optString("region").takeIf { it.isNotBlank() }
+        val customFeeds = parseCustomFeedsArray(json.optJSONArray("customFeeds"))
+        return UserPreferences(
+            personalizationEnabled = json.optBoolean("personalizationEnabled", false),
+            personalizationPrompt = json.optString("personalizationPrompt", ""),
+            selectedFeeds = feeds,
+            batchSize = json.optInt("batchSize", 5),
+            loadOnStart = json.optBoolean("loadOnStart", false),
+            showDiagnostics = json.optBoolean("showDiagnostics", true),
+            debugMode = json.optBoolean("debugMode", false),
+            alertsEnabled = json.optBoolean("alertsEnabled", false),
+            alertPrompt = json.optString("alertPrompt", ""),
+            region = regionVal,
+            customFeeds = customFeeds,
+        )
+    }
+
+    internal fun parseAlertItem(o: JSONObject): AlertItem = AlertItem(
+        id = o.optString("id"),
+        title = o.optString("title"),
+        link = o.optString("link"),
+        source = o.optString("source"),
+        published = o.optString("published"),
+        summary = o.str("summary"),
+        sentiment = o.str("sentiment"),
+        score = if (o.isNull("score")) null else o.optDouble("score"),
+        prompt = o.optString("prompt"),
+        createdAt = o.optString("createdAt"),
+        read = o.optBoolean("read", false),
+    )
+
+    internal fun parseAlertsResponse(json: JSONObject): AlertsResponse {
+        val arr = json.optJSONArray("alerts")
+        val items = if (arr != null) {
+            (0 until arr.length()).map { parseAlertItem(arr.getJSONObject(it)) }
+        } else {
+            emptyList()
+        }
+        val unread = json.optInt("unreadCount", items.count { !it.read })
+        return AlertsResponse(items, unread)
+    }
+
     suspend fun fetchPreferences(baseUrl: String, idToken: String?): UserPreferences? = withContext(Dispatchers.IO) {
         if (idToken.isNullOrBlank()) return@withContext null
         val conn = URL("${baseUrl.trimEnd('/')}/api/preferences").openConnection() as HttpURLConnection
@@ -34,17 +163,7 @@ object FeedApi {
         try {
             if (conn.responseCode != 200) return@withContext null
             val json = JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
-            val feedsJson = json.optJSONArray("selectedFeeds")
-            val feeds = if (feedsJson != null) (0 until feedsJson.length()).map { feedsJson.getString(it) }.toSet() else null
-            UserPreferences(
-                personalizationEnabled = json.optBoolean("personalizationEnabled", false),
-                personalizationPrompt = json.optString("personalizationPrompt", ""),
-                selectedFeeds = feeds,
-                batchSize = json.optInt("batchSize", 5),
-                loadOnStart = json.optBoolean("loadOnStart", false),
-                showDiagnostics = json.optBoolean("showDiagnostics", true),
-                debugMode = json.optBoolean("debugMode", false),
-            )
+            parsePreferences(json)
         } catch (_: Exception) {
             null
         } finally {
@@ -56,7 +175,7 @@ object FeedApi {
         if (idToken.isNullOrBlank()) return@withContext false
         val conn = URL("${baseUrl.trimEnd('/')}/api/preferences").openConnection() as HttpURLConnection
         conn.connectTimeout = 5_000
-        conn.readTimeout = 5_000
+        conn.readTimeout = 10_000
         conn.requestMethod = "PUT"
         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
         conn.setRequestProperty("Authorization", "Bearer $idToken")
@@ -69,11 +188,124 @@ object FeedApi {
                 put("loadOnStart", prefs.loadOnStart)
                 put("showDiagnostics", prefs.showDiagnostics)
                 put("debugMode", prefs.debugMode)
+                put("alertsEnabled", prefs.alertsEnabled)
+                put("alertPrompt", prefs.alertPrompt)
+                put(
+                    "customFeeds",
+                    JSONArray().apply {
+                        for (cf in prefs.customFeeds) {
+                            put(
+                                JSONObject().apply {
+                                    put("id", cf.id)
+                                    put("name", cf.name)
+                                    put("url", cf.url)
+                                },
+                            )
+                        }
+                    },
+                )
+                if (!prefs.region.isNullOrBlank()) {
+                    put("region", prefs.region)
+                }
                 if (prefs.selectedFeeds != null) {
                     put("selectedFeeds", org.json.JSONArray(prefs.selectedFeeds))
                 }
             }
             conn.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(payload.toString()) }
+            conn.responseCode == 200
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun registerFcmToken(baseUrl: String, idToken: String?, fcmToken: String): Boolean = withContext(Dispatchers.IO) {
+        if (idToken.isNullOrBlank() || fcmToken.isBlank()) return@withContext false
+        val conn = URL("${baseUrl.trimEnd('/')}/api/devices/fcm-token").openConnection() as HttpURLConnection
+        conn.connectTimeout = 5_000
+        conn.readTimeout = 5_000
+        conn.requestMethod = "POST"
+        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        conn.setRequestProperty("Authorization", "Bearer $idToken")
+        conn.doOutput = true
+        try {
+            val payload = JSONObject().apply {
+                put("token", fcmToken)
+                put("platform", "android")
+            }
+            conn.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(payload.toString()) }
+            conn.responseCode == 200
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun unregisterFcmToken(baseUrl: String, idToken: String?, fcmToken: String): Boolean = withContext(Dispatchers.IO) {
+        if (idToken.isNullOrBlank() || fcmToken.isBlank()) return@withContext false
+        val encoded = URLEncoder.encode(fcmToken, "UTF-8")
+        val conn = URL("${baseUrl.trimEnd('/')}/api/devices/fcm-token?token=$encoded").openConnection() as HttpURLConnection
+        conn.connectTimeout = 5_000
+        conn.readTimeout = 5_000
+        conn.requestMethod = "DELETE"
+        conn.setRequestProperty("Authorization", "Bearer $idToken")
+        try {
+            conn.responseCode == 200
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun fetchAlerts(baseUrl: String, idToken: String?, limit: Int = 50): AlertsResponse? = withContext(Dispatchers.IO) {
+        if (idToken.isNullOrBlank()) return@withContext null
+        val conn = URL("${baseUrl.trimEnd('/')}/api/alerts?limit=$limit").openConnection() as HttpURLConnection
+        conn.connectTimeout = 5_000
+        conn.readTimeout = 10_000
+        conn.setRequestProperty("Authorization", "Bearer $idToken")
+        try {
+            if (conn.responseCode != 200) return@withContext null
+            val json = JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+            parseAlertsResponse(json)
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun markAlertRead(baseUrl: String, idToken: String?, alertId: String): Boolean = withContext(Dispatchers.IO) {
+        if (idToken.isNullOrBlank() || alertId.isBlank()) return@withContext false
+        val encoded = URLEncoder.encode(alertId, "UTF-8")
+        val conn = URL("${baseUrl.trimEnd('/')}/api/alerts/$encoded/read").openConnection() as HttpURLConnection
+        conn.connectTimeout = 5_000
+        conn.readTimeout = 5_000
+        conn.requestMethod = "POST"
+        conn.setRequestProperty("Authorization", "Bearer $idToken")
+        conn.doOutput = true
+        try {
+            conn.outputStream.use { }
+            conn.responseCode == 200
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun markAllAlertsRead(baseUrl: String, idToken: String?): Boolean = withContext(Dispatchers.IO) {
+        if (idToken.isNullOrBlank()) return@withContext false
+        val conn = URL("${baseUrl.trimEnd('/')}/api/alerts/read-all").openConnection() as HttpURLConnection
+        conn.connectTimeout = 5_000
+        conn.readTimeout = 5_000
+        conn.requestMethod = "POST"
+        conn.setRequestProperty("Authorization", "Bearer $idToken")
+        conn.doOutput = true
+        try {
+            conn.outputStream.use { }
             conn.responseCode == 200
         } catch (_: Exception) {
             false
@@ -95,7 +327,16 @@ object FeedApi {
             val items = json.getJSONArray("feeds")
             val defaults = json.getJSONArray("default")
             FeedCatalog(
-                (0 until items.length()).map { index -> items.getJSONObject(index).let { FeedOption(it.getString("id"), it.getString("name")) } },
+                (0 until items.length()).map { index ->
+                    items.getJSONObject(index).let {
+                        FeedOption(
+                            id = it.getString("id"),
+                            name = it.getString("name"),
+                            url = if (it.isNull("url")) null else it.optString("url").takeIf { u -> u.isNotBlank() },
+                            isCustom = it.optBoolean("custom", false),
+                        )
+                    }
+                },
                 (0 until defaults.length()).map { defaults.getString(it) }.toSet(),
             )
         } finally {

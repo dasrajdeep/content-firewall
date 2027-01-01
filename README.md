@@ -141,7 +141,7 @@ All `/api/*` endpoints require a valid Google ID token in `Authorization: Bearer
 
 #### Built-in Feed IDs
 
-`google` (Google News), `cbs` (CBS News), `nbc` (NBC News), `vox` (Vox), `business_insider` (Business Insider), `new_yorker` (The New Yorker), and `custom` (when `--feed-url` is configured on the server).
+`google` (Google News) is the sole built-in mandatory feed (plus `custom` when `--feed-url` is configured on the server). All other RSS feeds are optional and user-configurable (up to 25 per user) via `customFeeds` in `PUT /api/preferences` or Android Settings → **Add custom RSS feed**, stored per user in Firestore.
 
 ## Android App (`app/`)
 
