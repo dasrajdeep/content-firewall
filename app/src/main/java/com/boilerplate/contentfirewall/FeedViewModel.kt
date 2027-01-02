@@ -9,15 +9,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.boilerplate.contentfirewall.auth.GoogleAuthManager
+import com.boilerplate.contentfirewall.auth.GoogleUser
 import com.boilerplate.contentfirewall.data.AlertItem
 import com.boilerplate.contentfirewall.data.Article
 import com.boilerplate.contentfirewall.data.CustomFeed
 import com.boilerplate.contentfirewall.data.FeedApi
+import com.boilerplate.contentfirewall.data.FeedCatalog
+import com.boilerplate.contentfirewall.data.UnauthorizedException
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 
@@ -86,10 +92,134 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     private var job: Job? = null
     private val seen = HashSet<String>()
 
+    private val reAuthMutex = Mutex()
+    private var reAuthHandler: (suspend () -> Result<GoogleUser>)? = null
+    private var pendingReAuth = false
+    private var pendingLoadOnAuth = false
+
     init {
         if (userEmail != null && loadOnStart) {
-            load()
+            if (!GoogleAuthManager.isTokenExpired(userIdToken)) {
+                load()
+            } else {
+                pendingLoadOnAuth = true
+            }
         }
+    }
+
+    fun attachReAuthHandler(handler: suspend () -> Result<GoogleUser>) {
+        reAuthHandler = handler
+    }
+
+    fun detachReAuthHandler() {
+        reAuthHandler = null
+    }
+
+    private fun persistCredentials(email: String, displayName: String?, idToken: String) {
+        userEmail = email
+        userDisplayName = displayName
+        userIdToken = idToken
+        authError = null
+        prefs.edit()
+            .putString("userEmail", email)
+            .putString("userDisplayName", displayName)
+            .putString("userIdToken", idToken)
+            .apply()
+    }
+
+    private suspend fun handleExpiredSession(message: String) {
+        withContext(Dispatchers.Main) {
+            userEmail = null
+            userDisplayName = null
+            userIdToken = null
+            authError = message
+            pendingReAuth = false
+            pendingLoadOnAuth = false
+            job?.cancel()
+            loading = false
+            done = false
+            error = null
+            prefs.edit()
+                .remove("userEmail")
+                .remove("userDisplayName")
+                .remove("userIdToken")
+                .apply()
+        }
+    }
+
+    /**
+     * Re-triggers Google Sign-In via the attached Activity when the ID token is expired or rejected (401).
+     * Concurrent callers share a single sign-in prompt via [reAuthMutex].
+     */
+    suspend fun refreshAuthToken(failedToken: String?): String? = reAuthMutex.withLock {
+        val current = userIdToken
+        if (!current.isNullOrBlank() && current != failedToken && !GoogleAuthManager.isTokenExpired(current)) {
+            return@withLock current
+        }
+
+        val handler = reAuthHandler
+        if (handler == null) {
+            pendingReAuth = true
+            return@withLock null
+        }
+
+        val result = withContext(Dispatchers.Main) { handler() }
+        result.fold(
+            onSuccess = { user ->
+                withContext(Dispatchers.Main) {
+                    persistCredentials(user.email, user.displayName, user.idToken)
+                }
+                pendingReAuth = false
+                user.idToken
+            },
+            onFailure = { err ->
+                val message = if (err is androidx.credentials.exceptions.GetCredentialCancellationException) {
+                    "Session expired. Please sign in again."
+                } else {
+                    err.message ?: "Session expired. Please sign in again."
+                }
+                handleExpiredSession(message)
+                null
+            },
+        )
+    }
+
+    private suspend fun <T> withAuthRetry(block: suspend (String) -> T): T {
+        var token = userIdToken
+        if (token.isNullOrBlank() || GoogleAuthManager.isTokenExpired(token)) {
+            token = refreshAuthToken(token) ?: throw UnauthorizedException()
+        }
+        return try {
+            block(token)
+        } catch (e: UnauthorizedException) {
+            val freshToken = refreshAuthToken(token) ?: throw e
+            block(freshToken)
+        }
+    }
+
+    fun onAppStart() {
+        if (userEmail == null) return
+        viewModelScope.launch {
+            if (pendingReAuth || pendingLoadOnAuth || GoogleAuthManager.isTokenExpired(userIdToken)) {
+                val fresh = refreshAuthToken(userIdToken) ?: return@launch
+                if (pendingLoadOnAuth && !started) {
+                    pendingLoadOnAuth = false
+                    load()
+                }
+                try {
+                    registerCurrentFcmToken(fresh)
+                } catch (_: UnauthorizedException) {
+                }
+                refreshAlerts()
+            } else {
+                syncFcmToken()
+                refreshAlerts()
+            }
+        }
+    }
+
+    suspend fun fetchFeedsCatalog(): FeedCatalog = withAuthRetry { token ->
+        FeedApi.fetchFeeds(baseUrl, token)
     }
 
     fun updateSettings(
@@ -134,31 +264,37 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             .apply()
 
         // Sync with Firestore in background if logged in
-        if (!userIdToken.isNullOrBlank()) {
-            val token = userIdToken
+        if (userEmail != null) {
             val region = clientRegion()
+            val prefsPayload = com.boilerplate.contentfirewall.data.UserPreferences(
+                personalizationEnabled = newPersonalizationEnabled,
+                personalizationPrompt = newPersonalizationPrompt.trim(),
+                selectedFeeds = normalizedFeeds,
+                batchSize = clampedBatchSize,
+                loadOnStart = newLoadOnStart,
+                showDiagnostics = newShowDiagnostics,
+                debugMode = newDebugMode,
+                alertsEnabled = newAlertsEnabled,
+                alertPrompt = trimmedAlertPrompt,
+                region = region,
+                customFeeds = normalizedCustomFeeds,
+            )
             viewModelScope.launch {
-                // Ensure FCM device token is registered before PUT /api/preferences triggers alert evaluation
-                if (newAlertsEnabled) {
-                    registerCurrentFcmToken(token)
+                try {
+                    withAuthRetry { token ->
+                        // Ensure FCM device token is registered before PUT /api/preferences triggers alert evaluation
+                        if (newAlertsEnabled) {
+                            registerCurrentFcmToken(token)
+                        }
+                        FeedApi.savePreferences(
+                            baseUrl = baseUrl,
+                            idToken = token,
+                            prefs = prefsPayload,
+                        )
+                    }
+                } catch (_: UnauthorizedException) {
+                    // Handled by withAuthRetry -> handleExpiredSession
                 }
-                FeedApi.savePreferences(
-                    baseUrl = baseUrl,
-                    idToken = token,
-                    prefs = com.boilerplate.contentfirewall.data.UserPreferences(
-                        personalizationEnabled = newPersonalizationEnabled,
-                        personalizationPrompt = newPersonalizationPrompt.trim(),
-                        selectedFeeds = normalizedFeeds,
-                        batchSize = clampedBatchSize,
-                        loadOnStart = newLoadOnStart,
-                        showDiagnostics = newShowDiagnostics,
-                        debugMode = newDebugMode,
-                        alertsEnabled = newAlertsEnabled,
-                        alertPrompt = trimmedAlertPrompt,
-                        region = region,
-                        customFeeds = normalizedCustomFeeds,
-                    ),
-                )
             }
         }
         return true
@@ -187,25 +323,31 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun syncFcmToken() {
-        val token = userIdToken
-        if (token.isNullOrBlank()) return
+        if (userEmail == null) return
         viewModelScope.launch {
-            registerCurrentFcmToken(token)
+            try {
+                withAuthRetry { token ->
+                    registerCurrentFcmToken(token)
+                }
+            } catch (_: UnauthorizedException) {
+            }
         }
     }
 
     fun refreshAlerts() {
-        val token = userIdToken
-        if (token.isNullOrBlank() || alertsLoading) return
+        if (userEmail == null || alertsLoading) return
         alertsLoading = true
         viewModelScope.launch {
             try {
-                val res = FeedApi.fetchAlerts(baseUrl, token)
+                val res = withAuthRetry { token ->
+                    FeedApi.fetchAlerts(baseUrl, token)
+                }
                 if (res != null) {
                     alerts.clear()
                     alerts.addAll(res.alerts)
                     unreadAlertCount = res.unreadCount
                 }
+            } catch (_: UnauthorizedException) {
             } finally {
                 alertsLoading = false
             }
@@ -218,10 +360,14 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             alerts[idx] = alerts[idx].copy(read = true)
             unreadAlertCount = alerts.count { !it.read }
         }
-        val token = userIdToken
-        if (!token.isNullOrBlank()) {
+        if (userEmail != null) {
             viewModelScope.launch {
-                FeedApi.markAlertRead(baseUrl, token, alertId)
+                try {
+                    withAuthRetry { token ->
+                        FeedApi.markAlertRead(baseUrl, token, alertId)
+                    }
+                } catch (_: UnauthorizedException) {
+                }
             }
         }
     }
@@ -233,19 +379,61 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         unreadAlertCount = 0
-        val token = userIdToken
-        if (!token.isNullOrBlank()) {
+        if (userEmail != null) {
             viewModelScope.launch {
-                FeedApi.markAllAlertsRead(baseUrl, token)
+                try {
+                    withAuthRetry { token ->
+                        FeedApi.markAllAlertsRead(baseUrl, token)
+                    }
+                } catch (_: UnauthorizedException) {
+                }
             }
         }
     }
 
+    private fun resetLocalUserPreferences() {
+        batchSize = DEFAULT_BATCH_SIZE
+        loadOnStart = false
+        showDiagnostics = true
+        debugMode = false
+        selectedFeeds = null
+        customFeeds = emptyList()
+        personalizationEnabled = false
+        personalizationPrompt = ""
+        alertsEnabled = false
+        alertPrompt = ""
+        prefs.edit()
+            .remove("batchSize")
+            .remove("loadOnStart")
+            .remove("showDiagnostics")
+            .remove("debugMode")
+            .remove("selectedFeeds")
+            .remove("customFeedsJson")
+            .remove("personalizationEnabled")
+            .remove("personalizationPrompt")
+            .remove("alertsEnabled")
+            .remove("alertPrompt")
+            .apply()
+    }
+
     fun onSignedIn(email: String, displayName: String?, idToken: String? = null) {
+        val previousEmail = userEmail
+        if (previousEmail != null && !previousEmail.equals(email, ignoreCase = true)) {
+            resetLocalUserPreferences()
+            articles.clear()
+            alerts.clear()
+            unreadAlertCount = 0
+            seen.clear()
+            started = false
+            done = false
+            error = null
+        }
         userEmail = email
         userDisplayName = displayName
         userIdToken = idToken
         authError = null
+        pendingReAuth = false
+        pendingLoadOnAuth = false
         prefs.edit()
             .putString("userEmail", email)
             .putString("userDisplayName", displayName)
@@ -255,36 +443,43 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         // Fetch cloud preferences from Firestore & register FCM device token
         if (!idToken.isNullOrBlank()) {
             viewModelScope.launch {
-                registerCurrentFcmToken(idToken)
-                val cloudPrefs = FeedApi.fetchPreferences(baseUrl, idToken)
-                if (cloudPrefs != null) {
-                    personalizationEnabled = cloudPrefs.personalizationEnabled
-                    personalizationPrompt = cloudPrefs.personalizationPrompt
-                    alertsEnabled = cloudPrefs.alertsEnabled
-                    alertPrompt = cloudPrefs.alertPrompt
-                    customFeeds = cloudPrefs.customFeeds
-                    batchSize = cloudPrefs.batchSize
-                    loadOnStart = cloudPrefs.loadOnStart
-                    showDiagnostics = cloudPrefs.showDiagnostics
-                    debugMode = cloudPrefs.debugMode
-                    if (cloudPrefs.selectedFeeds != null) {
+                try {
+                    registerCurrentFcmToken(idToken)
+                    val cloudPrefs = FeedApi.fetchPreferences(baseUrl, idToken)
+                    if (cloudPrefs != null) {
+                        personalizationEnabled = cloudPrefs.personalizationEnabled
+                        personalizationPrompt = cloudPrefs.personalizationPrompt
+                        alertsEnabled = cloudPrefs.alertsEnabled
+                        alertPrompt = cloudPrefs.alertPrompt
+                        customFeeds = cloudPrefs.customFeeds
                         selectedFeeds = cloudPrefs.selectedFeeds
+                        batchSize = cloudPrefs.batchSize
+                        loadOnStart = cloudPrefs.loadOnStart
+                        showDiagnostics = cloudPrefs.showDiagnostics
+                        debugMode = cloudPrefs.debugMode
+                        prefs.edit().apply {
+                            putBoolean("personalizationEnabled", cloudPrefs.personalizationEnabled)
+                            putString("personalizationPrompt", cloudPrefs.personalizationPrompt)
+                            putBoolean("alertsEnabled", cloudPrefs.alertsEnabled)
+                            putString("alertPrompt", cloudPrefs.alertPrompt)
+                            putString("customFeedsJson", FeedApi.encodeCustomFeeds(cloudPrefs.customFeeds))
+                            if (cloudPrefs.selectedFeeds != null) {
+                                putStringSet("selectedFeeds", cloudPrefs.selectedFeeds)
+                            } else {
+                                remove("selectedFeeds")
+                            }
+                            putInt("batchSize", cloudPrefs.batchSize)
+                            putBoolean("loadOnStart", cloudPrefs.loadOnStart)
+                            putBoolean("showDiagnostics", cloudPrefs.showDiagnostics)
+                            putBoolean("debugMode", cloudPrefs.debugMode)
+                        }.apply()
                     }
-                    prefs.edit()
-                        .putBoolean("personalizationEnabled", cloudPrefs.personalizationEnabled)
-                        .putString("personalizationPrompt", cloudPrefs.personalizationPrompt)
-                        .putBoolean("alertsEnabled", cloudPrefs.alertsEnabled)
-                        .putString("alertPrompt", cloudPrefs.alertPrompt)
-                        .putString("customFeedsJson", FeedApi.encodeCustomFeeds(cloudPrefs.customFeeds))
-                        .putInt("batchSize", cloudPrefs.batchSize)
-                        .putBoolean("loadOnStart", cloudPrefs.loadOnStart)
-                        .putBoolean("showDiagnostics", cloudPrefs.showDiagnostics)
-                        .putBoolean("debugMode", cloudPrefs.debugMode)
-                        .apply()
-                }
-                refreshAlerts()
-                if (loadOnStart) {
-                    load()
+                    refreshAlerts()
+                    if (loadOnStart) {
+                        load()
+                    }
+                } catch (_: UnauthorizedException) {
+                    handleExpiredSession("Sign-in token was rejected. Please sign in again.")
                 }
             }
         } else if (loadOnStart) {
@@ -302,18 +497,17 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         job?.cancel()
         articles.clear()
         alerts.clear()
-        customFeeds = emptyList()
         unreadAlertCount = 0
         seen.clear()
         started = false
         loading = false
         done = false
         error = null
+        resetLocalUserPreferences()
         prefs.edit()
             .remove("userEmail")
             .remove("userDisplayName")
             .remove("userIdToken")
-            .remove("customFeedsJson")
             .apply()
         viewModelScope.launch {
             if (!previousIdToken.isNullOrBlank() && !previousFcmToken.isNullOrBlank()) {
@@ -379,21 +573,22 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         error = null
         val id = sessionId
         val pageSize = sessionBatchSize
-        val token = userIdToken
         job = viewModelScope.launch {
             try {
-                val count = FeedApi.streamPage(
-                    baseUrl = baseUrl,
-                    limit = pageSize,
-                    offset = offset,
-                    hint = sessionHint,
-                    region = clientRegion(),
-                    feeds = sessionFeeds,
-                    idToken = token,
-                ) { a ->
-                    withContext(Dispatchers.Main) {
-                        // The feed can shift between pages, so skip articles already shown.
-                        if (id == sessionId && seen.add(a.link)) articles.add(a)
+                val count = withAuthRetry { token ->
+                    FeedApi.streamPage(
+                        baseUrl = baseUrl,
+                        limit = pageSize,
+                        offset = offset,
+                        hint = sessionHint,
+                        region = clientRegion(),
+                        feeds = sessionFeeds,
+                        idToken = token,
+                    ) { a ->
+                        withContext(Dispatchers.Main) {
+                            // The feed can shift between pages, so skip articles already shown.
+                            if (id == sessionId && seen.add(a.link)) articles.add(a)
+                        }
                     }
                 }
                 if (id == sessionId) {
@@ -403,6 +598,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
+            } catch (_: UnauthorizedException) {
+                // Re-auth was cancelled or failed; user has been routed back to SignInScreen.
             } catch (e: Exception) {
                 if (id == sessionId) {
                     error = e.message ?: e.javaClass.simpleName

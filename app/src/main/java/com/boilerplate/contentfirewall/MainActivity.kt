@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.ui.Modifier
 import androidx.core.net.toUri
+import com.boilerplate.contentfirewall.auth.GoogleAuthManager
 import com.boilerplate.contentfirewall.notifications.AlertNotificationHelper
 import com.boilerplate.contentfirewall.ui.FeedScreen
 import com.boilerplate.contentfirewall.ui.theme.ContentFirewallTheme
@@ -39,10 +40,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (vm.userEmail != null) {
-            vm.syncFcmToken()
-            vm.refreshAlerts()
+        vm.attachReAuthHandler {
+            GoogleAuthManager.signIn(this@MainActivity, BuildConfig.GOOGLE_WEB_CLIENT_ID)
         }
+        vm.onAppStart()
+    }
+
+    override fun onStop() {
+        vm.detachReAuthHandler()
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {

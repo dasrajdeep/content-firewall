@@ -414,7 +414,7 @@ private fun SettingsDialog(
     LaunchedEffect(Unit) {
         catalog = null
         try {
-            val loaded = FeedApi.fetchFeeds(vm.baseUrl, vm.userIdToken)
+            val loaded = vm.fetchFeedsCatalog()
             val serverCustom = loaded.feeds.filter { it.isCustom && !it.url.isNullOrBlank() }
                 .map { CustomFeed(id = it.id, name = it.name, url = it.url!!) }
             if (serverCustom.isNotEmpty() && customFeeds.isEmpty()) {
@@ -427,6 +427,8 @@ private fun SettingsDialog(
             feedsError = null
         } catch (error: kotlinx.coroutines.CancellationException) {
             throw error
+        } catch (_: com.boilerplate.contentfirewall.data.UnauthorizedException) {
+            onDismiss()
         } catch (error: Exception) {
             feedsError = "Unable to load feeds from server"
         }

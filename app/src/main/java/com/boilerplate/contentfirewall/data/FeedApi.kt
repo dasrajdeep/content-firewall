@@ -13,6 +13,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+class UnauthorizedException(message: String = "Server returned 401") : IOException(message)
+
 data class CustomFeed(
     val id: String,
     val name: String,
@@ -155,15 +157,18 @@ object FeedApi {
     }
 
     suspend fun fetchPreferences(baseUrl: String, idToken: String?): UserPreferences? = withContext(Dispatchers.IO) {
-        if (idToken.isNullOrBlank()) return@withContext null
+        if (idToken.isNullOrBlank()) throw UnauthorizedException("Missing ID token")
         val conn = URL("${baseUrl.trimEnd('/')}/api/preferences").openConnection() as HttpURLConnection
         conn.connectTimeout = 5_000
         conn.readTimeout = 5_000
         conn.setRequestProperty("Authorization", "Bearer $idToken")
         try {
+            if (conn.responseCode == 401) throw UnauthorizedException()
             if (conn.responseCode != 200) return@withContext null
             val json = JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
             parsePreferences(json)
+        } catch (e: UnauthorizedException) {
+            throw e
         } catch (_: Exception) {
             null
         } finally {
@@ -172,7 +177,7 @@ object FeedApi {
     }
 
     suspend fun savePreferences(baseUrl: String, idToken: String?, prefs: UserPreferences): Boolean = withContext(Dispatchers.IO) {
-        if (idToken.isNullOrBlank()) return@withContext false
+        if (idToken.isNullOrBlank()) throw UnauthorizedException("Missing ID token")
         val conn = URL("${baseUrl.trimEnd('/')}/api/preferences").openConnection() as HttpURLConnection
         conn.connectTimeout = 5_000
         conn.readTimeout = 10_000
@@ -212,7 +217,10 @@ object FeedApi {
                 }
             }
             conn.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(payload.toString()) }
+            if (conn.responseCode == 401) throw UnauthorizedException()
             conn.responseCode == 200
+        } catch (e: UnauthorizedException) {
+            throw e
         } catch (_: Exception) {
             false
         } finally {
@@ -221,7 +229,8 @@ object FeedApi {
     }
 
     suspend fun registerFcmToken(baseUrl: String, idToken: String?, fcmToken: String): Boolean = withContext(Dispatchers.IO) {
-        if (idToken.isNullOrBlank() || fcmToken.isBlank()) return@withContext false
+        if (idToken.isNullOrBlank()) throw UnauthorizedException("Missing ID token")
+        if (fcmToken.isBlank()) return@withContext false
         val conn = URL("${baseUrl.trimEnd('/')}/api/devices/fcm-token").openConnection() as HttpURLConnection
         conn.connectTimeout = 5_000
         conn.readTimeout = 5_000
@@ -235,7 +244,10 @@ object FeedApi {
                 put("platform", "android")
             }
             conn.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(payload.toString()) }
+            if (conn.responseCode == 401) throw UnauthorizedException()
             conn.responseCode == 200
+        } catch (e: UnauthorizedException) {
+            throw e
         } catch (_: Exception) {
             false
         } finally {
@@ -261,15 +273,18 @@ object FeedApi {
     }
 
     suspend fun fetchAlerts(baseUrl: String, idToken: String?, limit: Int = 50): AlertsResponse? = withContext(Dispatchers.IO) {
-        if (idToken.isNullOrBlank()) return@withContext null
+        if (idToken.isNullOrBlank()) throw UnauthorizedException("Missing ID token")
         val conn = URL("${baseUrl.trimEnd('/')}/api/alerts?limit=$limit").openConnection() as HttpURLConnection
         conn.connectTimeout = 5_000
         conn.readTimeout = 10_000
         conn.setRequestProperty("Authorization", "Bearer $idToken")
         try {
+            if (conn.responseCode == 401) throw UnauthorizedException()
             if (conn.responseCode != 200) return@withContext null
             val json = JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
             parseAlertsResponse(json)
+        } catch (e: UnauthorizedException) {
+            throw e
         } catch (_: Exception) {
             null
         } finally {
@@ -278,7 +293,8 @@ object FeedApi {
     }
 
     suspend fun markAlertRead(baseUrl: String, idToken: String?, alertId: String): Boolean = withContext(Dispatchers.IO) {
-        if (idToken.isNullOrBlank() || alertId.isBlank()) return@withContext false
+        if (idToken.isNullOrBlank()) throw UnauthorizedException("Missing ID token")
+        if (alertId.isBlank()) return@withContext false
         val encoded = URLEncoder.encode(alertId, "UTF-8")
         val conn = URL("${baseUrl.trimEnd('/')}/api/alerts/$encoded/read").openConnection() as HttpURLConnection
         conn.connectTimeout = 5_000
@@ -288,7 +304,10 @@ object FeedApi {
         conn.doOutput = true
         try {
             conn.outputStream.use { }
+            if (conn.responseCode == 401) throw UnauthorizedException()
             conn.responseCode == 200
+        } catch (e: UnauthorizedException) {
+            throw e
         } catch (_: Exception) {
             false
         } finally {
@@ -297,7 +316,7 @@ object FeedApi {
     }
 
     suspend fun markAllAlertsRead(baseUrl: String, idToken: String?): Boolean = withContext(Dispatchers.IO) {
-        if (idToken.isNullOrBlank()) return@withContext false
+        if (idToken.isNullOrBlank()) throw UnauthorizedException("Missing ID token")
         val conn = URL("${baseUrl.trimEnd('/')}/api/alerts/read-all").openConnection() as HttpURLConnection
         conn.connectTimeout = 5_000
         conn.readTimeout = 5_000
@@ -306,7 +325,10 @@ object FeedApi {
         conn.doOutput = true
         try {
             conn.outputStream.use { }
+            if (conn.responseCode == 401) throw UnauthorizedException()
             conn.responseCode == 200
+        } catch (e: UnauthorizedException) {
+            throw e
         } catch (_: Exception) {
             false
         } finally {
@@ -322,6 +344,7 @@ object FeedApi {
             conn.setRequestProperty("Authorization", "Bearer $idToken")
         }
         try {
+            if (conn.responseCode == 401) throw UnauthorizedException()
             if (conn.responseCode != 200) throw IOException("Server returned ${conn.responseCode}")
             val json = JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
             val items = json.getJSONArray("feeds")
@@ -371,6 +394,7 @@ object FeedApi {
         // Closing the socket is the only way to interrupt a blocking read on cancellation.
         val handle = currentCoroutineContext().job.invokeOnCompletion { conn.disconnect() }
         try {
+            if (conn.responseCode == 401) throw UnauthorizedException()
             if (conn.responseCode != 200) throw IOException("Server returned ${conn.responseCode}")
             var count = 0
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->

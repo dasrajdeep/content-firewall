@@ -23,6 +23,52 @@ data class GoogleUser(
 
 object GoogleAuthManager {
 
+    private const val BASE64_URL_ALPHABET =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    private val EXP_CLAIM_REGEX = Regex(""""exp"\s*:\s*(\d+)""")
+
+    private fun decodeBase64Url(input: String): String? {
+        val cleaned = input.trim().trimEnd('=')
+        if (cleaned.isEmpty()) return null
+        val out = ByteArray((cleaned.length * 3) / 4)
+        var outIndex = 0
+        var buffer = 0
+        var bitsCollected = 0
+        for (ch in cleaned) {
+            val value = BASE64_URL_ALPHABET.indexOf(ch)
+            if (value < 0) return null
+            buffer = (buffer shl 6) or value
+            bitsCollected += 6
+            if (bitsCollected >= 8) {
+                bitsCollected -= 8
+                if (outIndex < out.size) {
+                    out[outIndex++] = ((buffer shr bitsCollected) and 0xFF).toByte()
+                }
+            }
+        }
+        return String(out, 0, outIndex, Charsets.UTF_8)
+    }
+
+    /** Extracts the JWT `exp` claim (Unix epoch seconds), or null if malformed. */
+    fun decodeJwtExpirationSeconds(idToken: String?): Long? {
+        if (idToken.isNullOrBlank()) return null
+        val parts = idToken.split('.')
+        if (parts.size != 3) return null
+        val payloadJson = decodeBase64Url(parts[1]) ?: return null
+        val match = EXP_CLAIM_REGEX.find(payloadJson) ?: return null
+        return match.groupValues[1].toLongOrNull()
+    }
+
+    /** Returns true if the token is missing, malformed, expired, or within [skewSeconds] of expiring. */
+    fun isTokenExpired(
+        idToken: String?,
+        nowEpochSeconds: Long = System.currentTimeMillis() / 1000L,
+        skewSeconds: Long = 60L,
+    ): Boolean {
+        val exp = decodeJwtExpirationSeconds(idToken) ?: return true
+        return exp - skewSeconds <= nowEpochSeconds
+    }
+
     private fun generateNonce(): String {
         val bytes = ByteArray(32)
         SecureRandom().nextBytes(bytes)
