@@ -14,7 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.core.net.toUri
 import com.boilerplate.contentfirewall.auth.GoogleAuthManager
 import com.boilerplate.contentfirewall.notifications.AlertNotificationHelper
-import com.boilerplate.contentfirewall.ui.FeedScreen
+import com.boilerplate.contentfirewall.ui.MainAppScreen
 import com.boilerplate.contentfirewall.ui.theme.ContentFirewallTheme
 
 class MainActivity : ComponentActivity() {
@@ -27,12 +27,12 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             ContentFirewallTheme {
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    if (vm.userEmail == null) {
+                if (vm.userEmail == null) {
+                    Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
                         com.boilerplate.contentfirewall.ui.SignInScreen(vm, Modifier.padding(innerPadding))
-                    } else {
-                        FeedScreen(vm, Modifier.padding(innerPadding))
                     }
+                } else {
+                    MainAppScreen(vm, Modifier.fillMaxSize())
                 }
             }
         }
