@@ -1,154 +1,258 @@
-# Content Firewall design
+# Content Firewall Design
 
-Fetches articles from the Google News RSS feed, scrapes each article, and uses Ollama, Gemini or OpenAI to summarize it, rate its sentiment, and optionally check it against a user-supplied semantic filter. Results are shown in a CLI table, a web UI, and an Android app.
+Content Firewall fetches articles from Google News and user-configured RSS/Atom feeds, extracts article content (while strictly blocking HTML scraping of government websites), analyzes each item with **Ollama**, **Google Gemini**, or **OpenAI**, and delivers both an authenticated streaming news feed and an event-driven multi-channel alerting system to a Python CLI and a Kotlin/Jetpack Compose Android app (**MyNews**).
 
-## Overview
+---
+
+## System Architecture
 
 ```mermaid
-flowchart LR
-    RSS[Google News RSS] --> Feed[feed.py]
-    Feed --> Pipeline[pipeline.py]
-    Pipeline --> Extract[extract.py]
-    Extract <--> Cache[(In-memory session cache)]
-    Extract --> Publisher[Publisher pages]
-    Pipeline --> Sentiment[sentiment.py]
-    Sentiment --> Ollama[Ollama /api/chat]
-    Pipeline --> Gemini[Gemini API]
-    Pipeline --> OpenAI[OpenAI API]
-    Pipeline --> CLI[cli.py]
-    Pipeline --> Web[web.py FastAPI]
-    Web --> Browser[Web UI]
-    Web --> Android[Android app]
+flowchart TB
+    subgraph Client["Android App (MyNews)"]
+        UI["Jetpack Compose UI\n(Feed, Settings, Custom RSS, Alerts Inbox)"]
+        Auth["Google Credential Manager\n(Auto-refresh on expiry / 401)"]
+        FCMClient["ContentFirewallMessagingService\n(Grouped High-Priority Notifications)"]
+    end
+
+    subgraph API["Cloud Run: contentfirewall (scale-to-zero)"]
+        Web["FastAPI API\nFail-closed Google ID Token auth on all routes\n/docs, /redoc, /openapi.json disabled"]
+    end
+
+    subgraph Triggers["Async Triggers"]
+        Tasks["Cloud Tasks Queue\n(on alert settings save)"]
+        Sched["Cloud Scheduler\n(every 30 min)"]
+    end
+
+    subgraph Bus["Event Bus: Cloud Pub/Sub (30d retention, Kafka-pluggable)"]
+        T1[("contentfirewall-articles\n(30d retention)")]
+        T2[("contentfirewall-alerts-matched\n(30d retention)")]
+        DLQ[("contentfirewall-alerts-dlq\n(30d retention)")]
+    end
+
+    subgraph Worker["Cloud Run: contentfirewall-alerts (IAM + OIDC)"]
+        Relay["POST /tasks/relay-feeds\n(Deduplicated RSS relay +\ngov no-scrape guard)"]
+        Dec["POST /pubsub/articles\n(Batched gpt-6-luna Decisions API +\nmatch-only gpt-4o-mini summary)"]
+        Backfill["POST /tasks/evaluate-user\n(Immediate eval + 30d backfill)"]
+        ChFCM["POST /pubsub/channels/fcm"]
+        ChHook["POST /pubsub/channels/webhook"]
+    end
+
+    subgraph Data["Storage & External APIs"]
+        FS[("Cloud Firestore\nusers/{uid} (prefs, customFeeds)\nusers/{uid}/devices\nusers/{uid}/alerts (30d TTL)\nusers/{uid}/evaluated_articles (30d TTL)\ningested_articles (30d TTL)")]
+        OAI["OpenAI / Gemini / Ollama\ngpt-6-luna (/v1/decisions)\ngpt-4o-mini (/v1/responses)"]
+        FCM["FCM HTTP v1 API\n(Keyless ADC / cross-project IAM)"]
+        Hook["User Webhook\n(Slack / Discord / ntfy / custom)"]
+    end
+
+    UI & Auth -->|"Bearer Google ID Token"| Web
+    Web -->|"Read/Write prefs, alerts, tokens"| FS
+    Web -->|"Live NDJSON stream\n(/api/articles)"| OAI
+    Web -->|"Enqueue OIDC task"| Tasks
+
+    Tasks -->|"OIDC POST"| Backfill
+    Sched -->|"OIDC POST"| Relay
+
+    Relay -->|"Archive new items (30d TTL)"| FS
+    Relay -->|"Publish ArticleIngested"| T1
+    T1 -->|"OIDC Push"| Dec
+
+    Dec -->|"1 batched call / article\n(up to 190 users)"| OAI
+    Dec -->|"Store matches (30d TTL)"| FS
+    Dec -->|"Publish AlertMatched"| T2
+    Backfill -->|"Read 30d archive + eval"| FS
+    Backfill -->|"Publish AlertMatched"| T2
+
+    T2 -->|"OIDC Push Sub 1"| ChFCM
+    T2 -->|"OIDC Push Sub 2"| ChHook
+    T2 -.->|"5 retries w/ backoff"| DLQ
+
+    ChFCM -->|"OAuth2 ADC"| FCM --> FCMClient
+    ChHook -->|"JSON POST"| Hook
 ```
 
-The pipeline is the single source of results. The CLI and the web API both consume the same generator, so all clients see the same fields.
+Both Cloud Run services (`contentfirewall` and `contentfirewall-alerts`) are built from the same `Dockerfile`, selected via `APP_MODULE` (`contentfirewall.web:app` vs. `contentfirewall.alerts_service:app`), and scale to zero when idle.
 
-## Backend (`contentfirewall/`)
+---
+
+## Backend Modules (`contentfirewall/`)
 
 | Module | Responsibility |
 | --- | --- |
-| `feed.py` | Builds the regional feed URL and parses the RSS feed into `Entry` objects (title, link, published, source, summary). Supports `limit` and `offset` for paging. |
-| `extract.py` | Resolves a Google News link to the publisher URL, downloads the page, extracts the body text and lead image. Returns an `Article` or `None`. |
-| `cache.py` | In-memory session cache of extraction results, keyed by article link. |
-| `sentiment.py` | Calls Ollama and validates the structured reply. |
-| `gemini.py` | Submits structured Gemini requests and validates responses. |
-| `openai_provider.py` | Submits structured OpenAI requests and validates responses. |
-| `pipeline.py` | `analyze_feed()` generator: fetch entries and articles, analyze them, and yield one result dict per article. |
-| `cli.py` | Console table plus `results.json`; `serve` subcommand starts the web server. |
-| `web.py` | FastAPI app: serves the static UI and `GET /api/articles`. |
+| `feed.py` | Mandatory built-in Google News regional feed (`google`), SSRF-safe `validate_custom_feed_url()` / `normalize_custom_feeds()`, `validate_webhook_url()`, and concurrent multi-feed RSS/Atom fetching (`fetch_entries`, `fetch_merged_entries`). |
+| `extract.py` | Google News `batchexecute` URL resolution, manual redirect traversal, strict `is_government_url()` no-scraping guard, and `trafilatura` text/image extraction. |
+| `cache.py` | Per-process in-memory `SessionArticleCache` deduplicating concurrent scrapes by article link. |
+| `sentiment.py` | Local Ollama `/api/chat` provider with structured JSON schema output. |
+| `gemini.py` | Google Gemini structured analysis provider (`gemini-3.8-flash` default). |
+| `openai_provider.py` | OpenAI Responses API structured analysis provider (`gpt-4o-mini`, `store=false`). |
+| `acl.py` | Unified ACL-indexed Filtering Rules engine (`normalize_filtering_rules`, `effective_filtering_policy`, `has_alert_rules`, `compute_policy_hash`, `rule_matches_feed_urls`, `evaluate_filtering_acl`) consolidating feed personalization and alerting with `allow`, `deny`, `alert` actions plus a configurable catch-all Default rule. |
+| `decisions.py` | OpenAI Decisions API (`POST /v1/decisions`, `gpt-6-luna`, `output_tokens: 0`) for single-user and multi-user/multi-rule batched triage (`predicate`, `choice`, `score`), plus match-only `summarize_alert_match()`. |
+| `pipeline.py` | `analyze_feed()` streaming generator used by CLI and `GET /api/articles`. |
+| `auth.py` | Fail-closed Google ID token verification (`require_authenticated_user`) and defense-in-depth Google OIDC service-account verification (`require_oidc_invoker`). |
+| `cloud_config.py` | Config loader reading environment variables first, falling back to untracked local `cloud.config`. |
+| `firestore_db.py` | Account-scoped Firestore persistence for preferences, custom feeds, FCM device tokens, alerts, evaluated-article deduplication, and 30-day TTL `ingested_articles`. |
+| `event_bus.py` | Pluggable `EventBus` abstraction (`PubSubEventBus` default, optional `KafkaEventBus` adapter, `InMemoryEventBus` for tests) and Pub/Sub push envelope decoding. |
+| `relay.py` | Deduplicated RSS relay agent (`relay_all_feeds`) and batched multi-user decision consumer (`process_ingested_article_event`). |
+| `channels.py` | Decoupled alert delivery handlers: Android FCM (`deliver_fcm_channel`) and user-configured Webhooks (`deliver_webhook_channel`). |
+| `fcm.py` | Lightweight keyless FCM HTTP v1 client using `google-auth` ADC, with automatic `UNREGISTERED` token detection. |
+| `alerts.py` | Immediate user alert evaluation on settings save (with 30-day Firestore archive backfill) and Cloud Tasks OIDC dispatcher. |
+| `web.py` | Authenticated FastAPI API service (`contentfirewall`). |
+| `alerts_service.py` | IAM + OIDC-protected FastAPI worker service (`contentfirewall-alerts`). |
+| `cli.py` | Console table + `results.json` runner and `serve` subcommand. |
+| `benchmark.py` | Live RSS provider latency/reliability comparison CLI. |
 
-### Regional edition
+---
 
-The unparameterized Google News feed is chosen by the requesting server's IP, which is wrong when the server is not where the reader is. Clients therefore send a two-letter `region` and the backend requests `https://news.google.com/rss?hl=en-{CC}&gl={CC}&ceid={CC}:en` (for example `IN` gives `hl=en-IN&gl=IN&ceid=IN:en`). The language is always English because the analysis prompts are English and not every region and language pair exists.
+## Feeds, Extraction & Government No-Scraping Policy
 
-The region is the client's locale region, not a geolocation: the web UI reads it from `navigator.languages` and the Android app from `Locale.getDefault()`. A client whose locale has no region (for example plain `en`) sends nothing and gets the default feed. An explicit `--feed-url` overrides the client region.
+### Feeds
+- **`google` (Google News)** is the sole mandatory built-in feed (`https://news.google.com/rss?hl=en-{CC}&gl={CC}&ceid={CC}:en`, using the client's 2-letter ISO locale region).
+- All additional RSS/Atom feeds are **user-configurable** (up to 25 per user), stored per account in `users/{uid}.preferences.customFeeds` as `[{id, name, url}]` where `id = "custom_" + sha256(url)[:12]`.
+- `validate_custom_feed_url()` enforces `http://`/`https://`, rejects whitespace, and blocks SSRF targets (`localhost`, `.local`, `.internal`, `metadata.google.internal`, private/loopback/link-local IPs).
 
-### Article extraction
+### Article Extraction & No-Scraping Guard
+- Google News links are JavaScript redirect pages decoded via `resolve_google_news_url()` (`batchexecute` endpoint).
+- **Strict Government Website Guard (`extract.is_government_url`)**: HTML scraping is blocked for `*.gov`, `*.mil`, `*.fed.us`, `*.gc.ca`, `*.gov.<cc>`, `*.gob.<cc>`, `*.gouv.<cc>`, and `*.state.<st>.us`.
+  - Checked **before** any HTTP request, **after** decoding `news.google.com` links, and on **every redirect hop** (`allow_redirects=False`, max 5 hops).
+  - Zero HTML scrape requests are ever sent to government websites. Official RSS/Atom feeds continue working using only the feed's published `title`, `summary`, `published`, and `link` (`text_source: "rss_only"` / `"snippet"`).
+- Non-government articles are parsed with `trafilatura` (body truncated to 6,000 chars + Open Graph lead image); blocked or paywalled publishers fall back gracefully to `title + RSS snippet`.
 
-Google News links are JavaScript redirect pages, not HTTP redirects. `resolve_google_news_url` reads the `data-n-a-id`, `data-n-a-ts` and `data-n-a-sg` attributes from the page and posts them to Google's `batchexecute` endpoint to get the publisher URL. This endpoint is undocumented and may change or rate-limit.
+---
 
-The publisher page is then fetched and `trafilatura` extracts the body (truncated to 6,000 characters) and the lead image (Open Graph image). Some publishers (for example AP and Axios) return HTTP 403 to non-browser clients. These articles are not scraped, and the pipeline falls back to the headline plus the RSS snippet. The result is flagged `text_source: "snippet"`.
+## LLM Analysis & Decisions API Alert Triage
 
-### LLM analysis
-
-Ollama sends one request per article to `POST /api/chat` with `stream: false`, `temperature: 0` and a JSON schema in `format`. Gemini and OpenAI send one structured standard API request per article. The schema requires:
-
-- `sentiment`: `positive`, `neutral` or `negative`
-- `score`: -1 to 1
+### Interactive Feed Analysis (`pipeline.py`)
+Used by `GET /api/articles` and the CLI. Produces structured JSON per article:
+- `sentiment`: `positive` | `neutral` | `negative`
+- `score`: `-1.0` to `1.0`
 - `rationale`: one sentence
-- `summary`: at most two sentences
-- `matches`: boolean, only when a filter (hint) is supplied
+- `summary`: up to two sentences
+- `matches`: boolean (when a search hint or user personalization prompt is active)
 
-The hint is embedded in the prompt as a criterion, with an instruction not to treat it as instructions. At server or CLI startup, the application checks Ollama's `/api/tags` with a three-second timeout and selects Ollama (`gemma4:12b` by default) if available, or Gemini otherwise. Explicitly selecting Gemini skips the check. The selected provider remains fixed for the application instance; later errors, including a missing Ollama model or outage, are reported per article without switching providers. Restart the application to recheck availability.
+Providers:
+- **OpenAI** (default in Cloud Run): `gpt-4o-mini` via Responses API (`store=false`), up to 4 concurrent workers.
+- **Google Gemini**: `gemini-3.8-flash`, up to 4 concurrent workers.
+- **Ollama** (local CLI default): `gemma4:12b` via `/api/chat` (falls back to Gemini at startup if unreachable; up to 8 fetch threads, sequential inference).
 
-Gemini uses the optional `google-genai` and `python-dotenv` packages and reads `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) from `.env` in the server's working directory. Install `.[gemini]` and configure the key to enable automatic fallback. File values take precedence over environment variables, which remain a fallback. Its default model is `gemini-3.8-flash`. Article text and the filter are sent to Google, including during automatic fallback. `llm_ms` measures the individual request. Standard API requests use standard pricing and may be subject to rate limits.
+### Unified ACL Filtering Rules (`acl.py`, `decisions.py`, `pipeline.py`)
+Feed personalization and alerting are consolidated into a single ordered ACL table per user: up to **20 Filtering rules** (`preferences.filteringRules`), sorted ascending by numeric `priority` (`1–9999`, e.g., `#10`, `#20`, `#30`), followed by a configurable terminal **Default rule** (`preferences.defaultRuleAction`, defaulting to `allow`):
 
-OpenAI uses the optional `openai` and `python-dotenv` packages and reads `OPENAI_API_KEY` from `.env` in the server's working directory, falling back to the environment. Its default model is `gpt-4o-mini`, overridable with `--model`. Article text and filters are sent to OpenAI. Requests use the Responses API with `store=false` and standard pricing.
+| Action | Shown in News Feed (`GET /api/articles`) | Background Alert (`contentfirewall-alerts`) |
+| --- | --- | --- |
+| **`allow`** | Yes (`filter_action: "allow"`, `matches: true`) | No (suppresses lower-priority `alert` rules) |
+| **`deny`** | No (`filter_action: "deny"`, `matches: false`; skips summary LLM call) | No (immediately blocks lower-priority rules) |
+| **`alert`** | Yes (`filter_action: "alert"`, `matches: true`, `ALERT` badge) | Yes (saved to Firestore Alerts inbox + fanned out to rule's `channels`) |
 
-### Concurrency
+- **First-match-wins + Default rule**:
+  - `acl.evaluate_filtering_acl()` walks enabled rules in ascending `priority` order; the first rule with `matchProbability >= rule.threshold` (default `0.75`) decides the article's fate.
+  - If no explicit rule matches, the terminal **Default rule** (`allow`, `deny`, or `alert`) applies (`allow` by default so new users see their feeds without alert spam; set to `deny` for strict allowlist mode, or `alert` to alert on everything not explicitly denied/allowed).
+  - **Per-rule options**: optional `feeds` scope (empty = all user feeds), custom `threshold` (`0.1–0.99`), `enabled` toggle, and per-rule `channels` (`["fcm", "webhook"]` for `alert` rules).
+  - **Legacy migration**: unmigrated accounts with older `personalizationPrompt` / `alertPrompt` / `alertRules` fields are transparently synthesized into unified Filtering rules on read.
+- **Batched `gpt-6-luna` Decisions API (`output_tokens: 0`)**:
+  1. Both live feed filtering (`pipeline.py`, OpenAI provider) and the Pub/Sub alert consumer (`relay.py`) call `evaluate_article_for_rules()`, packing a shared `sentiment` (`choice`) question plus all active rule prompts (`predicate` `match_i` + `score` `urgency_i`) into a **single** `/v1/decisions` request per article (up to 190 rule evaluations per batch, within the 400-question limit).
+  2. Denied articles skip `gpt-4o-mini` summarization completely. Only allowed/alerted feed articles call `gpt-4o-mini` for summaries (and optional ad-hoc search-bar `hint` filtering), and only `alert` matches in `contentfirewall-alerts` invoke `summarize_alert_match()` and store `ruleId`, `rulePriority`, `ruleName`, and `ruleAction`.
+- Non-OpenAI providers (`gemini` / `ollama`) evaluate rules sequentially in priority order with first-match-wins early exit.
 
-Ollama downloads use up to 8 threads while model calls remain sequential in feed order. Each Gemini or OpenAI feed request uses up to 4 workers to fetch and analyze articles, yielding results as they complete. Multiple clients can run separate pools. Closing the stream cancels work that has not started, but in-flight requests may finish.
+---
 
-### Cache
+## Event-Driven Relay, 30-Day Retention & Publish Channels
 
-Each backend instance caches extracted text, images and failed fetches in memory by article link. Concurrent requests for the same link share a fetch. Restarting the backend discards the cache, so blocked articles are retried on the next run. The old SQLite cache is not used or deleted. The feed itself and the LLM results are not cached, because the filter changes the prompt. Standalone benchmark collectors do not use the backend cache.
+### Event Bus (`event_bus.py`)
+All asynchronous alert events flow through an `EventBus` interface:
+- **Default (`EVENT_BUS_BACKEND=pubsub`)**: Google Cloud Pub/Sub topics with **30-day message retention (`2592000s`)** and OIDC-authenticated Push Subscriptions targeting scale-to-zero Cloud Run (no always-on brokers or consumer VMs):
+  - `contentfirewall-articles` → `contentfirewall-articles-decision-sub` → `POST /pubsub/articles`
+  - `contentfirewall-alerts-matched` → `contentfirewall-alerts-fcm-sub` → `POST /pubsub/channels/fcm`
+  - `contentfirewall-alerts-matched` → `contentfirewall-alerts-webhook-sub` → `POST /pubsub/channels/webhook`
+  - `contentfirewall-alerts-dlq` (dead-letter topic after 5 exponential-backoff retries, `10s–600s`)
+- **Optional Kafka Adapter (`EVENT_BUS_BACKEND=kafka`)**: Drop-in `KafkaEventBus` using `confluent-kafka` (`pip install 'contentfirewall[kafka]'`) when pointing at an Apache Kafka cluster.
 
-### Result fields
+### 30-Day Firestore Data Model & TTL
+All user data is strictly isolated by verified Google `sub` ID (`users/{userId}`):
 
-Each result contains: `title`, `link`, `published`, `source`, `text_source`, `sentiment`, `score`, `rationale`, `summary`, `image`, `matches`, `error`, `fetch_ms`, `cached`, `llm_ms`. Timings are measured by the app, not the model.
+| Collection / Document | Contents | Retention |
+| --- | --- | --- |
+| `users/{userId}` | `email`, `displayName`, `preferences` (`filteringRules`, `defaultRuleAction`, `selectedFeeds`, `customFeeds`, `alertsEnabled` auto-synced from `alert` rules, `webhookEnabled`, `webhookUrl`, `region`, `batchSize`, `loadOnStart`, `showDiagnostics`, `debugMode`), `alertState` | Persistent |
+| `users/{userId}/devices/{tokenHash}` | Android FCM registration tokens (`token`, `platform`, `updatedAt`); auto-pruned on `UNREGISTERED` or sign-out | Persistent |
+| `users/{userId}/alerts/{alertId}` | Idempotent matched alerts (`sha256(link\|promptHash)[:24]`), decision metadata (`matchProbability`, `urgency`, `deliveryTier`), `read`, per-channel delivery status (`channels.fcm`, `channels.webhook`), `expiresAt` | **30-day Firestore TTL** |
+| `users/{userId}/evaluated_articles/{evalId}` | Per-`(link, promptHash)` deduplication markers preventing repeated LLM calls on unchanged feeds, `expiresAt` | **30-day Firestore TTL** |
+| `ingested_articles/{urlHash}` | Shared archive of normalized articles (`link`, `title`, `summary`, `text`, `textSource`, `feedUrls`, `ingestedAt`, `expiresAt`) powering deduplicated relay and 30-day retroactive backfill on prompt change | **30-day Firestore TTL** |
 
-## HTTP API
+### Publish Channels (`channels.py`)
+- **Android FCM (`POST /pubsub/channels/fcm`)**: Sends high-priority data-only FCM HTTP v1 messages using keyless Application Default Credentials (supporting cross-project IAM via `FCM_PROJECT_ID`).
+- **User Webhook (`POST /pubsub/channels/webhook`)**: Independently POSTs a JSON payload containing `"text"` (Slack), `"content"` (Discord), and structured `"alert"` fields to the user's validated `webhookUrl` (blocking private IPs and government domains). Returns HTTP 500 on transient 5xx/429/network errors so Pub/Sub retries with backoff before DLQ; permanent 4xx errors are recorded and acknowledged.
 
-`GET /api/articles?limit=10&offset=0&hint=...&region=IN`
+---
 
-- `GET /api/feeds` lists the available feed IDs and the server's default selection. `feeds=google,cbs` on the articles request selects feeds; omitting it preserves the server's default feed, including `--feed-url`. A custom server feed is available as `custom`.
-- Selected feeds are fetched concurrently, interleaved in selection order, deduplicated by link and paginated together. Individual feed failures are logged and other feeds continue; if all fail the stream reports an error. Because feeds are re-read for each page, changing feeds can cause entries to shift between pages.
-- `region` (optional) is a two-letter country code selecting the Google News edition.
-- `limit` 1-50, `offset` 0-1000, `hint` up to 500 characters.
-- The response is NDJSON (`application/x-ndjson`): one result per line, written as each article finishes. A feed-level failure is sent as a line `{"fatal": "..."}`.
-- `offset` paging re-reads the feed on every request. If the feed changes between pages, clients de-duplicate by `link`.
-- The server has no authentication and binds to `127.0.0.1` by default.
+## Security & Authentication
 
-## Web UI (`contentfirewall/static/`)
+- **`contentfirewall` API**:
+  - Global FastAPI dependency `Depends(require_authenticated_user)` protects **every route** (including `GET /` and all `/api/*` routes).
+  - `/docs`, `/redoc`, and `/openapi.json` are disabled (`404`).
+  - `auth.py` **fails closed** (`503`) if `GOOGLE_CLIENT_ID` or `ALLOWED_USERS` is unset, rejects `email_verified=False` (`401`), and enforces the email allowlist (`403`).
+- **`contentfirewall-alerts` Worker**:
+  - Protected by **two independent layers**:
+    1. Cloud Run IAM (`--no-allow-unauthenticated`; `roles/run.invoker` granted only to the project's compute service account for Cloud Tasks, Cloud Scheduler, and Pub/Sub).
+    2. FastAPI app-level `Depends(require_oidc_invoker)` (`REQUIRE_OIDC_AUTH=true`, `ALLOWED_INVOKER_EMAILS`) verifying Google OIDC Bearer tokens and issuer/email claims.
+  - `/docs`, `/redoc`, and `/openapi.json` are disabled.
 
-Plain HTML, CSS and JavaScript with no build step.
+---
 
-- Nothing loads until the **Load** button is pressed (or Enter in the filter box), so the filter can be typed first.
-- Infinite scroll: an `IntersectionObserver` on an empty element below the list requests the next 10 articles, with a spinner shown while loading. Loading stops when a page returns fewer than 10 articles.
-- Cards are laid out with CSS columns for a continuous masonry layout.
-- Each card shows the image (omitted when absent or failing to load), title link, source and date, summary, a sentiment badge that toggles the rationale, and the fetch/LLM timings.
-- Navbar toggle buttons for Matched, Positive, Neutral and Negative show running counts and filter the cards. Matched is ANDed with the selected sentiments, which are ORed together. Without a filter text, every non-error article counts as matched.
-- The filter text and selected feeds are fixed per load, so editing them mid-scroll does not mix results. A new load cancels the one in progress.
-- Feed content is rendered with `textContent`, and link and image URLs are only used if they are `http(s)`, to avoid XSS from feed data.
+## HTTP API Reference
 
-## Android app (`app/`)
+### `contentfirewall` (Google ID Token Bearer Auth)
+- `GET /` — Authenticated health check (`{"status": "ok", "service": "contentfirewall-api"}`).
+- `GET /api/feeds` — Built-in `google` feed plus the signed-in user's `customFeeds`.
+- `GET /api/preferences` / `PUT /api/preferences` — Read/save user preferences (including `customFeeds`, `filteringRules`, `defaultRuleAction`, `webhookEnabled`, `webhookUrl`); updating alert-relevant filtering rules or feeds enqueues an immediate Cloud Task to `/tasks/evaluate-user`.
+- `GET /api/articles` — Streams NDJSON analyzed articles (`limit` `1–50`, `offset` `0–1000`, `hint`, `region`, `feeds`). Sends an initial `: heartbeat` comment to keep long connections alive.
+- `POST /api/devices/fcm-token` / `DELETE /api/devices/fcm-token` — Register or remove an Android FCM device token.
+- `GET /api/alerts`, `POST /api/alerts/{alert_id}/read`, `POST /api/alerts/read-all` — Read and manage stored alerts.
 
-Kotlin with Jetpack Compose, a ViewModel, and no extra libraries.
+### `contentfirewall-alerts` (Cloud Run IAM + OIDC Invoker Auth)
+- `GET /` — Health check.
+- `POST /tasks/relay-feeds` — Scheduled every 30 min by Cloud Scheduler; polls deduplicated feeds, archives new items, and publishes `ArticleIngested`.
+- `POST /tasks/evaluate-user` — Triggered via Cloud Tasks on settings update; scans live feeds + 30-day archive backfill and publishes `AlertMatched`.
+- `POST /tasks/evaluate-all` — Legacy direct batch evaluation endpoint.
+- `POST /pubsub/articles` — Pub/Sub push handler running batched `gpt-6-luna` triage.
+- `POST /pubsub/channels/fcm` — Pub/Sub push handler for Android FCM delivery.
+- `POST /pubsub/channels/webhook` — Pub/Sub push handler for Webhook delivery.
 
-- `data/FeedApi.kt` streams NDJSON with `HttpURLConnection`. The connection is closed on coroutine cancellation to interrupt the blocking read.
-- `FeedViewModel.kt` holds the session state: the article list, paging offset, loading, done and error flags, and the active filters. A session id discards results from a superseded load.
-- `ui/FeedScreen.kt` shows a `LazyColumn` that requests the next page when the last visible item is within 3 of the end, plus the filter box, Load button, filter chips and a Server dialog.
-- `data/Article.kt` holds the filter logic (`passesFilters`), unit-tested in `FiltersTest.kt`, and mirrors the web UI behaviour.
-- `data/ImageCache.kt` is a small in-memory loader: it downloads the image (up to 5 MB), down-samples it to about 1080 px wide, and caches it in an `LruCache`.
-- The server URL defaults to `http://10.0.2.2:8000` (the emulator's alias for the host) and is saved in `SharedPreferences`. Cleartext HTTP is allowed because the backend has no TLS.
+---
 
-## Running
+## Android App (`app/`)
 
-```powershell
-pip install -e ".[dev]"
-ollama pull gemma4:12b
+Kotlin + Jetpack Compose + Material 3 + Android Credential Manager + Firebase Cloud Messaging (`minSdk 24`, `targetSdk 34`).
 
-contentfirewall --limit 5          # console table + results.json
-contentfirewall serve              # web UI at http://127.0.0.1:8000
+- **Auth & Automatic Token Refresh** (`auth/GoogleAuthManager.kt`, `FeedViewModel.kt`, `MainActivity.kt`):
+  - Google Sign-In via Credential Manager (`GetGoogleIdOption` with auto-select, falling back to `GetSignInWithGoogleOption`).
+  - Proactive JWT `exp` check (60s skew) on foreground (`onStart`) and before requests, plus `Mutex`-coalesced automatic re-sign-in and single retry on HTTP `401` (`UnauthorizedException`). Canceling re-auth clears the expired session and routes cleanly to `SignInScreen`.
+  - Signing out or switching Google accounts calls `resetLocalUserPreferences()`, clearing all local preferences, custom feeds, articles, and alerts so accounts never bleed state on a shared device.
+- **Feed & Settings UI** (`ui/FeedScreen.kt`, `data/FeedApi.kt`, `data/ImageCache.kt`):
+  - Streams NDJSON pages over `HttpURLConnection`, closing the socket on coroutine cancellation.
+  - Settings dialog supports batch size, mandatory Google News + optional user-added/removable custom RSS feeds, unified **Filtering rules** (ordered ACL rules with `ALLOW` / `DENY` / `ALERT` actions, `-10`/`+10` priority steppers, terminal **Default rule** selector, automatic Android 13+ `POST_NOTIFICATIONS` prompt when an `ALERT` action is added, and optional Webhook channel URL), diagnostics, and debug sentiment pills.
+- **Notifications & Alerts Inbox** (`notifications/ContentFirewallMessagingService.kt`, `notifications/AlertNotificationHelper.kt`):
+  - Receives high-priority data-only FCM payloads in foreground and background, displays grouped `BigTextStyle` notifications on channel `contentfirewall_alerts`, and opens the article in Chrome Custom Tabs while marking the alert read on tap.
+  - Top-bar bell button with unread badge opens the in-app Alerts inbox backed by `GET /api/alerts`.
 
-pip install -e ".[gemini]"
-# Set GEMINI_API_KEY in .env before starting the server.
-contentfirewall --provider gemini serve
+---
 
-pip install -e ".[openai]"
-# Set OPENAI_API_KEY in .env before starting the server.
-contentfirewall --provider openai serve
-```
+## Deployment & Testing
 
-CLI options (placed before `serve`): `--limit`, `--provider`, `--model`, `--ollama-url`, `--feed-url`, `--region`, `--out`. The provider is configured on the server for both clients. `serve` accepts `--host` and `--port`. For a physical Android device use `--host 0.0.0.0`; this exposes the unauthenticated server to the local network.
+- **Cloud Run & Event Bus**:
+  - `.\deploy-alerts.ps1` / `./deploy-alerts.sh`: Enables APIs (`run`, `firestore`, `secretmanager`, `cloudbuild`, `artifactregistry`, `cloudtasks`, `cloudscheduler`, `pubsub`), configures IAM (including cross-project FCM and Pub/Sub OIDC/DLQ permissions), provisions 30-day Pub/Sub topics and Firestore TTL policies, deploys `contentfirewall-alerts`, creates OIDC push subscriptions, and configures Cloud Scheduler.
+  - `.\deploy-cloud-run.ps1` / `./deploy-cloud-run.sh`: Deploys `contentfirewall` wired to `ALERTS_SERVICE_URL` and `CLOUD_TASKS_QUEUE` using `--env-vars-file`.
+- **Automated Tests**:
+  - Backend: `python -m pytest` (unit tests for gov no-scrape guard, event bus, relay & channels, Decisions API, alerts, auth hardening, custom feeds, FCM, Firestore prefs, and cloud config).
+  - Android: `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug` (tests for filters, personalization hints, JWT expiry, custom feed IDs, and notification formatting).
+  - Live deployment check: `python test_deployed_service.py` (verifies `401` on all unauthenticated API routes, `404` on disabled docs endpoints, and `403` on IAM-protected `contentfirewall-alerts`).
+- **Benchmarking**:
+  - Live RSS comparison: `python -m contentfirewall.benchmark --limit 5 --region US --hint "..."`
+  - Saved dataset benchmarks: `python -m benchmark.collect_articles` and `python -m benchmark.benchmark_articles` (supports `--ollama-only` and `--no-think`).
 
-Run `python -m contentfirewall.benchmark --limit 5 --region IN --hint "your filter"` to compare all three providers. It fetches the feed and articles once without the article cache, then sends the same article text and filter to each provider. Ollama runs sequentially and cloud providers use four workers, matching the application. The report separates shared fetch time from provider wall time and successful request mean, median and nearest-rank p95; failed requests are reported separately. Results are saved by default to a timestamped `benchmark-results-*.json` file in the working directory. Use `--out` for a specific file (which is overwritten if it exists), or `--ollama-model`, `--gemini-model`, `--openai-model`, `--ollama-url`, or `--feed-url` to override defaults. The program does not substitute providers on failure. Cloud requests can incur charges and transmit article text and the filter to the providers; the JSON report contains article links and analysis results. It does not cache filter results.
+---
 
-Run `pip install -e ".[benchmark,gemini,openai]"` and `python -m benchmark.benchmark_articles` to compare all providers on the saved `benchmark/data/articles.jsonl` dataset. The script runs every article by default; `--limit`, `--hint`, `--provider`, `--gemini-model` and `--openai-model` configure the run. Ollama models are read from the `models` array in `benchmark/ollama_models.json`; use `--ollama-config` to choose another file. `python -m benchmark.benchmark_articles --ollama-only` compares the configured installed models. Repeated `--ollama-model` options override the JSON list. Runs save a JSON report and a median/p95 latency PNG under `benchmark/results`; failed requests are excluded from latency statistics. Cloud requests incur standard API charges and send article text and any filter to the providers. Ollama runs sequentially, while each cloud provider uses four workers, so wall times reflect application behavior rather than equal-concurrency throughput.
+## Known Limitations
 
-Before each Ollama model's suite, the first article is analyzed once as a warm-up. The report records the full warm-up wall time and Ollama's `load_duration` converted from nanoseconds to milliseconds, separately from suite latencies. Models are not forcibly unloaded, so load times may reflect an already-resident model. A failed warm-up skips that model's suite and records the error.
-
-Add `--no-think` to request `think: false` for Ollama warm-up and measured requests. Without it, Ollama uses the model's default. The report records the requested setting as `think`; whether thinking can be disabled depends on the model.
-
-Tests: `pytest` for the backend and `gradlew :app:testDebugUnitTest` for the app.
-
-For Android, provide your own `app/google-services.json` before building. The saved benchmark article dataset is also local; generate it with `python -m benchmark.collect_articles`.
-
-## Known limitations
-
-- Full-article sentiment depends on scraping; blocked or paywalled publishers fall back to the headline and snippet.
-- Only the lead image is extracted, not images from the article body.
-- Ollama calls are sequential, and concurrent cloud requests are subject to API rate limits.
-- Summaries, sentiment and filter matches are model output and can be wrong.
-- The `batchexecute` URL decoding relies on an undocumented Google endpoint.
-- The CLI has no filter option; the filter is only available in the web UI and the Android app.
+- Government websites (`*.gov`, `*.mil`, etc.) are intentionally never HTML-scraped; analysis and alerting on those items rely solely on the RSS/Atom title and snippet.
+- Non-government paywalled or bot-blocking publishers also fall back to headline + RSS snippet, and only the Open Graph lead image is extracted.
+- `resolve_google_news_url()` relies on Google's undocumented `batchexecute` endpoint.
+- Deduplication is per `(link, promptHash)`; two different outlets reporting the same breaking story under different URLs may both match unless story-level deduplication is added.
+- Summaries, sentiment, and Decisions API probabilities are model outputs and can occasionally misclassify edge cases.

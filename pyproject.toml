@@ -24,6 +24,7 @@ openai = [
     "python-dotenv>=1.0",
     "google-cloud-firestore>=2.14",
     "google-cloud-tasks>=2.16",
+    "google-cloud-pubsub>=2.21",
     "google-auth>=2.27",
 ]
 cloud = [
@@ -31,8 +32,10 @@ cloud = [
     "python-dotenv>=1.0",
     "google-cloud-firestore>=2.14",
     "google-cloud-tasks>=2.16",
+    "google-cloud-pubsub>=2.21",
     "google-auth>=2.27",
 ]
+kafka = ["confluent-kafka>=2.5"]
 benchmark = ["matplotlib>=3.7"]
 
 [project.scripts]

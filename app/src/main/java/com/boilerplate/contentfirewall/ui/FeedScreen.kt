@@ -77,6 +77,7 @@ import com.boilerplate.contentfirewall.data.AlertItem
 import com.boilerplate.contentfirewall.data.Article
 import com.boilerplate.contentfirewall.data.CustomFeed
 import com.boilerplate.contentfirewall.data.FeedApi
+import com.boilerplate.contentfirewall.data.FilterRule
 import com.boilerplate.contentfirewall.data.ImageCache
 import com.boilerplate.contentfirewall.data.SENTIMENTS
 import com.boilerplate.contentfirewall.data.passesFilters
@@ -86,6 +87,13 @@ import kotlinx.coroutines.flow.filter
 private val Positive = Color(0xFF2E9E5B)
 private val Neutral = Color(0xFFD4A017)
 private val Negative = Color(0xFFD64545)
+private val AlertAccent = Color(0xFFE07A16)
+
+private fun filterActionColor(action: String?) = when (action?.lowercase()) {
+    "deny" -> Negative
+    "alert" -> AlertAccent
+    else -> Positive
+}
 
 private fun sentimentColor(s: String?) = when (s) {
     "positive" -> Positive
@@ -140,8 +148,8 @@ fun FeedScreen(vm: FeedViewModel, modifier: Modifier = Modifier) {
                 singleLine = true,
                 placeholder = {
                     Text(
-                        if (vm.personalizationEnabled && vm.personalizationPrompt.isNotBlank()) {
-                            "Filter personalized feed..."
+                        if (vm.hasActiveFiltering) {
+                            "Search within filtered feed..."
                         } else {
                             "Filter, e.g. mentions a layoff"
                         }
@@ -248,22 +256,22 @@ fun FeedScreen(vm: FeedViewModel, modifier: Modifier = Modifier) {
             currentDebugMode = vm.debugMode,
             currentFeeds = vm.selectedFeeds,
             currentCustomFeeds = vm.customFeeds,
-            currentPersonalizationEnabled = vm.personalizationEnabled,
-            currentPersonalizationPrompt = vm.personalizationPrompt,
-            currentAlertsEnabled = vm.alertsEnabled,
-            currentAlertPrompt = vm.alertPrompt,
-            onSave = { batchSize, autoLoad, diagnostics, debugMode, feeds, customFeeds, personalizationEnabled, personalizationPrompt, alertsEnabled, alertPrompt ->
+            currentFilteringRules = vm.filteringRules,
+            currentDefaultRuleAction = vm.defaultRuleAction,
+            currentWebhookEnabled = vm.webhookEnabled,
+            currentWebhookUrl = vm.webhookUrl,
+            onSave = { batchSize, autoLoad, diagnostics, debugMode, feeds, customFeeds, filteringRules, defaultRuleAction, webhookEnabled, webhookUrl ->
                 if (vm.updateSettings(
                         batchSize,
                         autoLoad,
                         diagnostics,
                         debugMode,
                         feeds,
-                        personalizationEnabled,
-                        personalizationPrompt,
-                        alertsEnabled,
-                        alertPrompt,
                         customFeeds,
+                        filteringRules,
+                        defaultRuleAction,
+                        webhookEnabled,
+                        webhookUrl,
                     )
                 ) {
                     showSettingsDialog = false
@@ -317,7 +325,7 @@ private fun AlertsDialog(
                     CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                 } else if (alerts.isEmpty()) {
                     Text(
-                        "No alerts yet. Enable News alerts in Settings to receive notifications when articles match your filter.",
+                        "No alerts yet. Add a Filtering rule with the ALERT action (or set the Default rule to ALERT) in Settings.",
                         color = Color.Gray,
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.align(Alignment.Center),
@@ -342,7 +350,18 @@ private fun AlertsDialog(
                                     color = if (linkable) MaterialTheme.colorScheme.primary else Color.Unspecified,
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
-                                val meta = listOf(item.source, item.published).filter { it.isNotBlank() }.joinToString(" \u00b7 ")
+                                val meta = listOfNotNull(
+                                    when {
+                                        item.rulePriority != null -> {
+                                            val rn = item.ruleName?.takeIf { it.isNotBlank() }
+                                            if (rn != null) "Rule #${item.rulePriority} ($rn)" else "Rule #${item.rulePriority}"
+                                        }
+                                        !item.ruleName.isNullOrBlank() -> item.ruleName
+                                        else -> null
+                                    },
+                                    item.source.takeIf { it.isNotBlank() },
+                                    item.published.takeIf { it.isNotBlank() },
+                                ).joinToString(" \u00b7 ")
                                 if (meta.isNotBlank()) {
                                     Text(meta, fontSize = 11.sp, color = Color.Gray)
                                 }
@@ -378,11 +397,11 @@ private fun SettingsDialog(
     currentDebugMode: Boolean,
     currentFeeds: Set<String>?,
     currentCustomFeeds: List<CustomFeed>,
-    currentPersonalizationEnabled: Boolean,
-    currentPersonalizationPrompt: String,
-    currentAlertsEnabled: Boolean,
-    currentAlertPrompt: String,
-    onSave: (Int, Boolean, Boolean, Boolean, Set<String>?, List<CustomFeed>, Boolean, String, Boolean, String) -> Unit,
+    currentFilteringRules: List<FilterRule>,
+    currentDefaultRuleAction: String,
+    currentWebhookEnabled: Boolean,
+    currentWebhookUrl: String,
+    onSave: (Int, Boolean, Boolean, Boolean, Set<String>?, List<CustomFeed>, List<FilterRule>, String, Boolean, String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -391,11 +410,21 @@ private fun SettingsDialog(
     var loadOnStart by remember { mutableStateOf(currentLoadOnStart) }
     var showDiagnostics by remember { mutableStateOf(currentShowDiagnostics) }
     var debugMode by remember { mutableStateOf(currentDebugMode) }
-    var personalizationEnabled by remember { mutableStateOf(currentPersonalizationEnabled) }
-    var personalizationPromptText by remember { mutableStateOf(currentPersonalizationPrompt) }
-    var alertsEnabled by remember { mutableStateOf(currentAlertsEnabled) }
-    var alertPromptText by remember { mutableStateOf(currentAlertPrompt) }
-    var alertPromptError by remember { mutableStateOf(false) }
+    val initialRules = remember(currentFilteringRules) {
+        currentFilteringRules.sortedWith(compareBy<FilterRule> { it.priority }.thenBy { it.id })
+    }
+    var filteringRules by remember { mutableStateOf(initialRules) }
+    var defaultRuleAction by remember { mutableStateOf(FeedApi.normalizeDefaultAction(currentDefaultRuleAction)) }
+    var newRulePriorityText by remember {
+        mutableStateOf((((initialRules.maxOfOrNull { it.priority } ?: 0) / 10 + 1) * 10).toString())
+    }
+    var newRuleAction by remember { mutableStateOf("allow") }
+    var newRuleName by remember { mutableStateOf("") }
+    var newRulePrompt by remember { mutableStateOf("") }
+    var ruleError by remember { mutableStateOf<String?>(null) }
+    var webhookEnabled by remember { mutableStateOf(currentWebhookEnabled) }
+    var webhookUrlText by remember { mutableStateOf(currentWebhookUrl) }
+    var webhookUrlError by remember { mutableStateOf(false) }
     var batchError by remember { mutableStateOf(false) }
     var selectedFeeds by remember { mutableStateOf(currentFeeds) }
     var customFeeds by remember { mutableStateOf(currentCustomFeeds) }
@@ -409,6 +438,14 @@ private fun SettingsDialog(
         contract = ActivityResultContracts.RequestPermission(),
     ) { _ ->
         vm.syncFcmToken()
+    }
+
+    val ensureNotificationPermission: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !AlertNotificationHelper.canPostNotifications(context)
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -598,109 +635,293 @@ private fun SettingsDialog(
                     )
                 }
 
-                // Personalization Section
+                // Unified Filtering Rules Section (consolidates Personalization & News Alerts)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().clickable { personalizationEnabled = !personalizationEnabled },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Personalization", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "Automatically filter feed with your personal interests",
-                                fontSize = 12.sp,
-                                color = Color.Gray,
-                            )
-                        }
-                        Switch(
-                            checked = personalizationEnabled,
-                            onCheckedChange = { personalizationEnabled = it },
-                        )
-                    }
-                    if (personalizationEnabled) {
-                        OutlinedTextField(
-                            value = personalizationPromptText,
-                            onValueChange = { personalizationPromptText = it.take(500) },
-                            label = { Text("Personal interests / filter") },
-                            placeholder = { Text("e.g. technology, AI breakthroughs, science") },
-                            modifier = Modifier.fillMaxWidth(),
-                            minLines = 2,
-                            maxLines = 4,
-                        )
-                        Text(
-                            "Applied automatically to every fetch. The top search bar can filter on top of this.",
-                            fontSize = 11.sp,
-                            color = Color.Gray,
-                        )
-                    }
-                }
+                    Text("Filtering rules", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Evaluated in priority order; first match wins. ALLOW shows in feed, DENY hides from feed & alerts, ALERT shows in feed and notifies you.",
+                        fontSize = 11.sp,
+                        color = Color.Gray,
+                    )
 
-                // News Alerts Section
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    val toggleAlerts: (Boolean) -> Unit = { enabled ->
-                        alertsEnabled = enabled
-                        alertPromptError = false
-                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                            !AlertNotificationHelper.canPostNotifications(context)
+                    filteringRules.forEach { rule ->
+                        val actionColor = filterActionColor(rule.action)
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Surface(
+                                            color = actionColor,
+                                            shape = RoundedCornerShape(4.dp),
+                                        ) {
+                                            Text(
+                                                "#${rule.priority} ${rule.action.uppercase()}",
+                                                color = Color.White,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                        Text(
+                                            rule.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    Checkbox(
+                                        checked = rule.enabled,
+                                        onCheckedChange = { checked ->
+                                            filteringRules = filteringRules.map {
+                                                if (it.id == rule.id) it.copy(enabled = checked) else it
+                                            }
+                                            if (checked && rule.action == "alert") {
+                                                ensureNotificationPermission()
+                                            }
+                                        },
+                                    )
+                                }
+                                Text(
+                                    rule.prompt,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (rule.enabled) Color.Unspecified else Color.Gray,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                ) {
+                                    TextButton(
+                                        onClick = {
+                                            val updated = (rule.priority - 10).coerceAtLeast(1)
+                                            filteringRules = filteringRules
+                                                .map { if (it.id == rule.id) it.copy(priority = updated) else it }
+                                                .sortedWith(compareBy<FilterRule> { it.priority }.thenBy { it.id })
+                                        },
+                                    ) { Text("-10", fontSize = 11.sp) }
+                                    TextButton(
+                                        onClick = {
+                                            val updated = (rule.priority + 10).coerceAtMost(9999)
+                                            filteringRules = filteringRules
+                                                .map { if (it.id == rule.id) it.copy(priority = updated) else it }
+                                                .sortedWith(compareBy<FilterRule> { it.priority }.thenBy { it.id })
+                                        },
+                                    ) { Text("+10", fontSize = 11.sp) }
+                                    TextButton(
+                                        onClick = {
+                                            filteringRules = filteringRules.filterNot { it.id == rule.id }
+                                        },
+                                    ) { Text("Remove", fontSize = 11.sp, color = Negative) }
+                                }
+                            }
+                        }
+                    }
+
+                    // Terminal Default Rule (always evaluated last)
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth().clickable { toggleAlerts(!alertsEnabled) },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("News alerts", style = MaterialTheme.typography.titleSmall)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Surface(
+                                    color = filterActionColor(defaultRuleAction),
+                                    shape = RoundedCornerShape(4.dp),
+                                ) {
+                                    Text(
+                                        "DEFAULT ${defaultRuleAction.uppercase()}",
+                                        color = Color.White,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                                Text(
+                                    "Default rule",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                             Text(
-                                "Notify me when RSS articles match an alert filter",
-                                fontSize = 12.sp,
-                                color = Color.Gray,
-                            )
-                        }
-                        Switch(
-                            checked = alertsEnabled,
-                            onCheckedChange = toggleAlerts,
-                        )
-                    }
-                    if (alertsEnabled) {
-                        OutlinedTextField(
-                            value = alertPromptText,
-                            onValueChange = {
-                                alertPromptText = it.take(500)
-                                alertPromptError = false
-                            },
-                            label = { Text("Alert filter prompt") },
-                            placeholder = { Text("e.g. breaking AI regulation, major outages, or layoffs") },
-                            isError = alertPromptError,
-                            modifier = Modifier.fillMaxWidth(),
-                            minLines = 2,
-                            maxLines = 4,
-                        )
-                        if (alertPromptError) {
-                            Text(
-                                "Enter an alert filter prompt or turn off News alerts",
-                                color = Negative,
-                                fontSize = 12.sp,
-                            )
-                        } else {
-                            Text(
-                                "Saving immediately checks your selected feeds and keeps monitoring in the background.",
+                                "Applied when no rule above matches an article.",
                                 fontSize = 11.sp,
                                 color = Color.Gray,
                             )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                for (act in listOf("allow", "deny", "alert")) {
+                                    FilterChip(
+                                        selected = defaultRuleAction == act,
+                                        onClick = {
+                                            defaultRuleAction = act
+                                            if (act == "alert") ensureNotificationPermission()
+                                        },
+                                        label = { Text(act.uppercase(), fontSize = 11.sp) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Add new Filtering rule
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Add filtering rule", style = MaterialTheme.typography.labelLarge)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = newRulePriorityText,
+                                onValueChange = {
+                                    newRulePriorityText = it.filter(Char::isDigit).take(4)
+                                    ruleError = null
+                                },
+                                label = { Text("Priority") },
+                                singleLine = true,
+                                modifier = Modifier.width(96.dp),
+                            )
+                            OutlinedTextField(
+                                value = newRuleName,
+                                onValueChange = { newRuleName = it.take(80) },
+                                label = { Text("Rule name") },
+                                placeholder = { Text("optional") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (act in listOf("allow", "deny", "alert")) {
+                                FilterChip(
+                                    selected = newRuleAction == act,
+                                    onClick = {
+                                        newRuleAction = act
+                                        if (act == "alert") ensureNotificationPermission()
+                                    },
+                                    label = { Text(act.uppercase(), fontSize = 11.sp) },
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = newRulePrompt,
+                            onValueChange = {
+                                newRulePrompt = it.take(500)
+                                ruleError = null
+                            },
+                            label = { Text("Rule match prompt") },
+                            placeholder = { Text("e.g. AI breakthroughs, policy changes, or clickbait") },
+                            isError = ruleError != null,
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 2,
+                            maxLines = 3,
+                        )
+                        ruleError?.let { Text(it, color = Negative, fontSize = 12.sp) }
+                        TextButton(
+                            onClick = {
+                                val prio = newRulePriorityText.toIntOrNull()
+                                val trimmedPrompt = newRulePrompt.trim()
+                                if (prio == null || prio !in 1..9999) {
+                                    ruleError = "Priority must be between 1 and 9999"
+                                } else if (trimmedPrompt.isEmpty()) {
+                                    ruleError = "Enter a rule prompt"
+                                } else if (filteringRules.size >= 20) {
+                                    ruleError = "Maximum of 20 filtering rules reached"
+                                } else {
+                                    if (newRuleAction == "alert") ensureNotificationPermission()
+                                    val id = FeedApi.filterRuleIdFor(prio, newRuleAction, trimmedPrompt)
+                                    val displayName = newRuleName.trim().ifEmpty { "Rule #$prio" }
+                                    val newRule = FilterRule(
+                                        id = id,
+                                        priority = prio,
+                                        name = displayName,
+                                        action = newRuleAction,
+                                        prompt = trimmedPrompt,
+                                        enabled = true,
+                                        channels = if (newRuleAction == "alert") listOf("fcm", "webhook") else emptyList(),
+                                    )
+                                    val nextRules = (filteringRules.filterNot { it.id == id } + newRule)
+                                        .sortedWith(compareBy<FilterRule> { it.priority }.thenBy { it.id })
+                                    filteringRules = nextRules
+                                    newRulePriorityText = (((nextRules.maxOfOrNull { it.priority } ?: 0) / 10 + 1) * 10).toString()
+                                    newRuleName = ""
+                                    newRulePrompt = ""
+                                    ruleError = null
+                                }
+                            },
+                        ) {
+                            Text("+ Add filtering rule")
+                        }
+                    }
+
+                    val hasAlertAction = defaultRuleAction == "alert" ||
+                        filteringRules.any { it.enabled && it.action == "alert" }
+                    if (hasAlertAction) {
+                        Text(
+                            "Saving immediately evaluates ALERT rules against your selected feeds (plus 30-day archive) and keeps monitoring in the background.",
+                            fontSize = 11.sp,
+                            color = Color.Gray,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                webhookEnabled = !webhookEnabled
+                                webhookUrlError = false
+                            },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Webhook channel (optional)", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "Also POST matched alerts to Slack, Discord, ntfy, or a custom URL",
+                                    fontSize = 11.sp,
+                                    color = Color.Gray,
+                                )
+                            }
+                            Switch(
+                                checked = webhookEnabled,
+                                onCheckedChange = {
+                                    webhookEnabled = it
+                                    webhookUrlError = false
+                                },
+                            )
+                        }
+                        if (webhookEnabled) {
+                            OutlinedTextField(
+                                value = webhookUrlText,
+                                onValueChange = {
+                                    webhookUrlText = it.take(500)
+                                    webhookUrlError = false
+                                },
+                                label = { Text("Webhook URL") },
+                                placeholder = { Text("https://hooks.slack.com/services/...") },
+                                isError = webhookUrlError,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            if (webhookUrlError) {
+                                Text(
+                                    "Enter a valid http:// or https:// webhook URL",
+                                    color = Negative,
+                                    fontSize = 12.sp,
+                                )
+                            }
                         }
                     }
                 }
@@ -770,11 +991,15 @@ private fun SettingsDialog(
                 onClick = {
                     val parsedBatch = batchSizeText.toIntOrNull()
                     val isBatchValid = parsedBatch != null && parsedBatch in 1..50
-                    val isAlertValid = !alertsEnabled || alertPromptText.trim().isNotEmpty()
+                    val hasAlertAction = defaultRuleAction == "alert" ||
+                        filteringRules.any { it.enabled && it.action == "alert" }
+                    val trimmedWebhook = webhookUrlText.trim()
+                    val isWebhookValid = !hasAlertAction || !webhookEnabled ||
+                        (isHttp(trimmedWebhook) && trimmedWebhook.none(Char::isWhitespace))
                     batchError = !isBatchValid
-                    alertPromptError = !isAlertValid
+                    webhookUrlError = !isWebhookValid
 
-                    if (isBatchValid && isAlertValid) {
+                    if (isBatchValid && isWebhookValid) {
                         onSave(
                             parsedBatch,
                             loadOnStart,
@@ -782,10 +1007,10 @@ private fun SettingsDialog(
                             debugMode,
                             selectedFeeds,
                             customFeeds,
-                            personalizationEnabled,
-                            personalizationPromptText,
-                            alertsEnabled,
-                            alertPromptText,
+                            filteringRules,
+                            defaultRuleAction,
+                            hasAlertAction && webhookEnabled,
+                            trimmedWebhook,
                         )
                     }
                 },
@@ -846,6 +1071,27 @@ private fun ArticleCard(a: Article, filtered: Boolean, showDiagnostics: Boolean,
                     style = MaterialTheme.typography.bodySmall,
                     color = Color.Gray,
                 )
+                if (a.filterAction == "alert" || (debugMode && !a.filterAction.isNullOrBlank())) {
+                    val ruleTag = when {
+                        a.matchedRulePriority != null && !a.matchedRuleName.isNullOrBlank() ->
+                            "${a.filterAction!!.uppercase()} \u00b7 #${a.matchedRulePriority} ${a.matchedRuleName}"
+                        !a.matchedRuleName.isNullOrBlank() ->
+                            "${a.filterAction!!.uppercase()} \u00b7 ${a.matchedRuleName}"
+                        else -> a.filterAction!!.uppercase()
+                    }
+                    Surface(
+                        color = filterActionColor(a.filterAction),
+                        shape = RoundedCornerShape(4.dp),
+                    ) {
+                        Text(
+                            ruleTag,
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
                 if (a.error != null) {
                     Text(a.error, color = Negative)
                 } else {

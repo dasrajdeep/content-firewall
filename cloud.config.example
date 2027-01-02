@@ -39,3 +39,10 @@ ALERT_PUSH_THRESHOLD=0.75
 ALERT_INBOX_THRESHOLD=0.55
 ALERT_MAX_ARTICLES_PER_RUN=30
 ALERT_MAX_NOTIFICATIONS_PER_RUN=5
+
+# Event bus & retention settings (default: GCP Pub/Sub with 30-day retention; set kafka for Kafka adapter)
+EVENT_BUS_BACKEND=pubsub
+RETENTION_DAYS=30
+PUBSUB_TOPIC_ARTICLES=contentfirewall-articles
+PUBSUB_TOPIC_ALERTS_MATCHED=contentfirewall-alerts-matched
+PUBSUB_TOPIC_ALERTS_DLQ=contentfirewall-alerts-dlq

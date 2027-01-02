@@ -16,6 +16,7 @@ import com.boilerplate.contentfirewall.data.Article
 import com.boilerplate.contentfirewall.data.CustomFeed
 import com.boilerplate.contentfirewall.data.FeedApi
 import com.boilerplate.contentfirewall.data.FeedCatalog
+import com.boilerplate.contentfirewall.data.FilterRule
 import com.boilerplate.contentfirewall.data.UnauthorizedException
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
@@ -47,13 +48,13 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var customFeeds by mutableStateOf(FeedApi.decodeCustomFeeds(prefs.getString("customFeedsJson", null)))
         private set
-    var personalizationEnabled by mutableStateOf(prefs.getBoolean("personalizationEnabled", false))
+    var filteringRules by mutableStateOf(loadInitialFilteringRules())
         private set
-    var personalizationPrompt by mutableStateOf(prefs.getString("personalizationPrompt", "") ?: "")
+    var defaultRuleAction by mutableStateOf(loadInitialDefaultRuleAction())
         private set
-    var alertsEnabled by mutableStateOf(prefs.getBoolean("alertsEnabled", false))
+    var webhookEnabled by mutableStateOf(prefs.getBoolean("webhookEnabled", false))
         private set
-    var alertPrompt by mutableStateOf(prefs.getString("alertPrompt", "") ?: "")
+    var webhookUrl by mutableStateOf(prefs.getString("webhookUrl", "") ?: "")
         private set
     var userEmail by mutableStateOf(prefs.getString("userEmail", null))
         private set
@@ -63,6 +64,12 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var authError by mutableStateOf<String?>(null)
         private set
+
+    val hasAlertRules: Boolean
+        get() = defaultRuleAction == "alert" || filteringRules.any { it.enabled && it.action == "alert" }
+
+    val hasActiveFiltering: Boolean
+        get() = filteringRules.any { it.enabled } || defaultRuleAction != "allow"
 
     val articles = mutableStateListOf<Article>()
     val activeFilters = mutableStateListOf<String>()
@@ -105,6 +112,61 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
                 pendingLoadOnAuth = true
             }
         }
+    }
+
+    private fun loadInitialFilteringRules(): List<FilterRule> {
+        val unified = prefs.getString("filteringRulesJson", null)
+        if (unified != null) {
+            return FeedApi.decodeFilterRules(unified)
+        }
+        val migrated = mutableListOf<FilterRule>()
+        if (prefs.getBoolean("alertsEnabled", false)) {
+            val legacyAlerts = FeedApi.decodeFilterRules(prefs.getString("alertRulesJson", null), legacyAlertMode = true)
+            if (legacyAlerts.isNotEmpty()) {
+                migrated.addAll(legacyAlerts)
+            } else {
+                val legacyPrompt = (prefs.getString("alertPrompt", "") ?: "").trim()
+                if (legacyPrompt.isNotEmpty()) {
+                    migrated.add(
+                        FilterRule(
+                            id = FeedApi.filterRuleIdFor(100, "alert", legacyPrompt),
+                            priority = 100,
+                            name = "Alert rule",
+                            action = "alert",
+                            prompt = legacyPrompt,
+                            channels = listOf("fcm", "webhook"),
+                        ),
+                    )
+                }
+            }
+        }
+        if (prefs.getBoolean("personalizationEnabled", false)) {
+            val pPrompt = (prefs.getString("personalizationPrompt", "") ?: "").trim()
+            if (pPrompt.isNotEmpty()) {
+                val prio = ((migrated.maxOfOrNull { it.priority } ?: 100) + 100).coerceAtMost(9999)
+                migrated.add(
+                    FilterRule(
+                        id = FeedApi.filterRuleIdFor(prio, "allow", pPrompt),
+                        priority = prio,
+                        name = "Personalization",
+                        action = "allow",
+                        prompt = pPrompt,
+                    ),
+                )
+            }
+        }
+        return migrated.sortedWith(compareBy<FilterRule> { it.priority }.thenBy { it.id })
+    }
+
+    private fun loadInitialDefaultRuleAction(): String {
+        val saved = prefs.getString("defaultRuleAction", null)
+        if (saved != null) return FeedApi.normalizeDefaultAction(saved)
+        if (prefs.getBoolean("personalizationEnabled", false) &&
+            !(prefs.getString("personalizationPrompt", "") ?: "").isBlank()
+        ) {
+            return "deny"
+        }
+        return "allow"
     }
 
     fun attachReAuthHandler(handler: suspend () -> Result<GoogleUser>) {
@@ -228,26 +290,34 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         newShowDiagnostics: Boolean,
         newDebugMode: Boolean,
         newFeeds: Set<String>?,
-        newPersonalizationEnabled: Boolean,
-        newPersonalizationPrompt: String,
-        newAlertsEnabled: Boolean = alertsEnabled,
-        newAlertPrompt: String = alertPrompt,
         newCustomFeeds: List<CustomFeed> = customFeeds,
+        newFilteringRules: List<FilterRule> = filteringRules,
+        newDefaultRuleAction: String = defaultRuleAction,
+        newWebhookEnabled: Boolean = webhookEnabled,
+        newWebhookUrl: String = webhookUrl,
     ): Boolean {
         val clampedBatchSize = newBatchSize.coerceIn(1, 50)
-        val trimmedAlertPrompt = newAlertPrompt.trim()
+        val normalizedRules = newFilteringRules
+            .sortedWith(compareBy<FilterRule> { it.priority }.thenBy { it.id })
+            .take(20)
+        val normalizedDefault = FeedApi.normalizeDefaultAction(newDefaultRuleAction)
+        val alertsActive = normalizedDefault == "alert" || normalizedRules.any { it.enabled && it.action == "alert" }
+        val trimmedWebhookUrl = newWebhookUrl.trim()
+        val effectiveWebhookEnabled = alertsActive && newWebhookEnabled && trimmedWebhookUrl.isNotEmpty()
         val normalizedCustomFeeds = newCustomFeeds.distinctBy { it.url.trim() }.take(25)
         val normalizedFeeds = (newFeeds.orEmpty() + "google").toSet()
+
         batchSize = clampedBatchSize
         loadOnStart = newLoadOnStart
         showDiagnostics = newShowDiagnostics
         debugMode = newDebugMode
         selectedFeeds = normalizedFeeds
         customFeeds = normalizedCustomFeeds
-        personalizationEnabled = newPersonalizationEnabled
-        personalizationPrompt = newPersonalizationPrompt.trim()
-        alertsEnabled = newAlertsEnabled
-        alertPrompt = trimmedAlertPrompt
+        filteringRules = normalizedRules
+        defaultRuleAction = normalizedDefault
+        webhookEnabled = effectiveWebhookEnabled
+        webhookUrl = trimmedWebhookUrl
+
         prefs.edit()
             .remove("baseUrl")
             .putInt("batchSize", clampedBatchSize)
@@ -257,25 +327,30 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             .putBoolean("debugMode", newDebugMode)
             .putStringSet("selectedFeeds", normalizedFeeds)
             .putString("customFeedsJson", FeedApi.encodeCustomFeeds(normalizedCustomFeeds))
-            .putBoolean("personalizationEnabled", newPersonalizationEnabled)
-            .putString("personalizationPrompt", personalizationPrompt)
-            .putBoolean("alertsEnabled", newAlertsEnabled)
-            .putString("alertPrompt", trimmedAlertPrompt)
+            .putString("filteringRulesJson", FeedApi.encodeFilterRules(normalizedRules))
+            .putString("defaultRuleAction", normalizedDefault)
+            .putBoolean("webhookEnabled", effectiveWebhookEnabled)
+            .putString("webhookUrl", trimmedWebhookUrl)
+            .remove("personalizationEnabled")
+            .remove("personalizationPrompt")
+            .remove("alertsEnabled")
+            .remove("alertPrompt")
+            .remove("alertRulesJson")
             .apply()
 
         // Sync with Firestore in background if logged in
         if (userEmail != null) {
             val region = clientRegion()
             val prefsPayload = com.boilerplate.contentfirewall.data.UserPreferences(
-                personalizationEnabled = newPersonalizationEnabled,
-                personalizationPrompt = newPersonalizationPrompt.trim(),
                 selectedFeeds = normalizedFeeds,
                 batchSize = clampedBatchSize,
                 loadOnStart = newLoadOnStart,
                 showDiagnostics = newShowDiagnostics,
                 debugMode = newDebugMode,
-                alertsEnabled = newAlertsEnabled,
-                alertPrompt = trimmedAlertPrompt,
+                filteringRules = normalizedRules,
+                defaultRuleAction = normalizedDefault,
+                webhookEnabled = effectiveWebhookEnabled,
+                webhookUrl = trimmedWebhookUrl,
                 region = region,
                 customFeeds = normalizedCustomFeeds,
             )
@@ -283,7 +358,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
                 try {
                     withAuthRetry { token ->
                         // Ensure FCM device token is registered before PUT /api/preferences triggers alert evaluation
-                        if (newAlertsEnabled) {
+                        if (alertsActive) {
                             registerCurrentFcmToken(token)
                         }
                         FeedApi.savePreferences(
@@ -398,10 +473,10 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         debugMode = false
         selectedFeeds = null
         customFeeds = emptyList()
-        personalizationEnabled = false
-        personalizationPrompt = ""
-        alertsEnabled = false
-        alertPrompt = ""
+        filteringRules = emptyList()
+        defaultRuleAction = "allow"
+        webhookEnabled = false
+        webhookUrl = ""
         prefs.edit()
             .remove("batchSize")
             .remove("loadOnStart")
@@ -409,10 +484,15 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             .remove("debugMode")
             .remove("selectedFeeds")
             .remove("customFeedsJson")
+            .remove("filteringRulesJson")
+            .remove("defaultRuleAction")
             .remove("personalizationEnabled")
             .remove("personalizationPrompt")
             .remove("alertsEnabled")
             .remove("alertPrompt")
+            .remove("alertRulesJson")
+            .remove("webhookEnabled")
+            .remove("webhookUrl")
             .apply()
     }
 
@@ -447,10 +527,10 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
                     registerCurrentFcmToken(idToken)
                     val cloudPrefs = FeedApi.fetchPreferences(baseUrl, idToken)
                     if (cloudPrefs != null) {
-                        personalizationEnabled = cloudPrefs.personalizationEnabled
-                        personalizationPrompt = cloudPrefs.personalizationPrompt
-                        alertsEnabled = cloudPrefs.alertsEnabled
-                        alertPrompt = cloudPrefs.alertPrompt
+                        filteringRules = cloudPrefs.filteringRules
+                        defaultRuleAction = cloudPrefs.defaultRuleAction
+                        webhookEnabled = cloudPrefs.webhookEnabled
+                        webhookUrl = cloudPrefs.webhookUrl
                         customFeeds = cloudPrefs.customFeeds
                         selectedFeeds = cloudPrefs.selectedFeeds
                         batchSize = cloudPrefs.batchSize
@@ -458,10 +538,10 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
                         showDiagnostics = cloudPrefs.showDiagnostics
                         debugMode = cloudPrefs.debugMode
                         prefs.edit().apply {
-                            putBoolean("personalizationEnabled", cloudPrefs.personalizationEnabled)
-                            putString("personalizationPrompt", cloudPrefs.personalizationPrompt)
-                            putBoolean("alertsEnabled", cloudPrefs.alertsEnabled)
-                            putString("alertPrompt", cloudPrefs.alertPrompt)
+                            putString("filteringRulesJson", FeedApi.encodeFilterRules(cloudPrefs.filteringRules))
+                            putString("defaultRuleAction", cloudPrefs.defaultRuleAction)
+                            putBoolean("webhookEnabled", cloudPrefs.webhookEnabled)
+                            putString("webhookUrl", cloudPrefs.webhookUrl)
                             putString("customFeedsJson", FeedApi.encodeCustomFeeds(cloudPrefs.customFeeds))
                             if (cloudPrefs.selectedFeeds != null) {
                                 putStringSet("selectedFeeds", cloudPrefs.selectedFeeds)
@@ -472,6 +552,11 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
                             putBoolean("loadOnStart", cloudPrefs.loadOnStart)
                             putBoolean("showDiagnostics", cloudPrefs.showDiagnostics)
                             putBoolean("debugMode", cloudPrefs.debugMode)
+                            remove("personalizationEnabled")
+                            remove("personalizationPrompt")
+                            remove("alertsEnabled")
+                            remove("alertPrompt")
+                            remove("alertRulesJson")
                         }.apply()
                     }
                     refreshAlerts()
@@ -533,16 +618,6 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         if (!activeFilters.remove(name)) activeFilters.add(name)
     }
 
-    fun computeEffectiveHint(searchHint: String = hintText): String {
-        val p = if (personalizationEnabled) personalizationPrompt.trim() else ""
-        val q = searchHint.trim()
-        return when {
-            p.isNotEmpty() && q.isNotEmpty() -> "$p; specifically: $q"
-            p.isNotEmpty() -> p
-            else -> q
-        }
-    }
-
     fun load() {
         if (userEmail == null) return
         job?.cancel()
@@ -554,10 +629,10 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         error = null
         loading = false
         started = true
-        sessionHint = computeEffectiveHint()
+        sessionHint = hintText.trim()
         sessionBatchSize = batchSize
         sessionFeeds = selectedFeeds?.toSet()
-        filtered = sessionHint.isNotEmpty()
+        filtered = sessionHint.isNotEmpty() || filteringRules.any { it.enabled } || defaultRuleAction == "deny"
         loadNextPage()
     }
 

@@ -21,6 +21,18 @@ data class CustomFeed(
     val url: String,
 )
 
+data class FilterRule(
+    val id: String,
+    val priority: Int,
+    val name: String,
+    val action: String = "allow",
+    val prompt: String,
+    val enabled: Boolean = true,
+    val feeds: List<String> = emptyList(),
+    val threshold: Double = 0.75,
+    val channels: List<String> = emptyList(),
+)
+
 data class FeedOption(
     val id: String,
     val name: String,
@@ -30,15 +42,15 @@ data class FeedOption(
 data class FeedCatalog(val feeds: List<FeedOption>, val defaults: Set<String>)
 
 data class UserPreferences(
-    val personalizationEnabled: Boolean,
-    val personalizationPrompt: String,
     val selectedFeeds: Set<String>?,
     val batchSize: Int,
     val loadOnStart: Boolean,
     val showDiagnostics: Boolean,
     val debugMode: Boolean,
-    val alertsEnabled: Boolean = false,
-    val alertPrompt: String = "",
+    val filteringRules: List<FilterRule> = emptyList(),
+    val defaultRuleAction: String = "allow",
+    val webhookEnabled: Boolean = false,
+    val webhookUrl: String = "",
     val region: String? = null,
     val customFeeds: List<CustomFeed> = emptyList(),
 )
@@ -55,6 +67,9 @@ data class AlertItem(
     val prompt: String,
     val createdAt: String,
     val read: Boolean,
+    val rulePriority: Int? = null,
+    val ruleName: String? = null,
+    val ruleAction: String? = null,
 )
 
 data class AlertsResponse(
@@ -63,10 +78,110 @@ data class AlertsResponse(
 )
 
 object FeedApi {
+    val VALID_FILTER_ACTIONS = setOf("allow", "deny", "alert")
+
     fun customFeedIdFor(url: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(url.trim().toByteArray(Charsets.UTF_8))
         val hex = digest.joinToString("") { "%02x".format(it) }
         return "custom_${hex.take(12)}"
+    }
+
+    fun filterRuleIdFor(priority: Int, action: String, prompt: String): String {
+        val raw = "$priority|${action.trim().lowercase()}|${prompt.trim().lowercase()}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        return "rule_${hex.take(10)}"
+    }
+
+    fun alertRuleIdFor(priority: Int, action: String, prompt: String): String =
+        filterRuleIdFor(priority, action, prompt)
+
+    fun normalizeDefaultAction(raw: String?): String =
+        raw?.trim()?.lowercase()?.takeIf { it in VALID_FILTER_ACTIONS } ?: "allow"
+
+    internal fun encodeFilterRules(rules: List<FilterRule>): String {
+        val arr = JSONArray()
+        for (rule in rules.sortedWith(compareBy<FilterRule> { it.priority }.thenBy { it.id })) {
+            val normalizedAction = rule.action.trim().lowercase().takeIf { it in VALID_FILTER_ACTIONS } ?: "allow"
+            val effectiveChannels = if (normalizedAction == "alert") {
+                rule.channels.ifEmpty { listOf("fcm", "webhook") }
+            } else {
+                emptyList()
+            }
+            arr.put(
+                JSONObject().apply {
+                    put("id", rule.id)
+                    put("priority", rule.priority)
+                    put("name", rule.name)
+                    put("action", normalizedAction)
+                    put("prompt", rule.prompt)
+                    put("enabled", rule.enabled)
+                    put("feeds", JSONArray(rule.feeds))
+                    put("threshold", rule.threshold)
+                    put("channels", JSONArray(effectiveChannels))
+                },
+            )
+        }
+        return arr.toString()
+    }
+
+    internal fun decodeFilterRules(rawJson: String?, legacyAlertMode: Boolean = false): List<FilterRule> {
+        if (rawJson.isNullOrBlank()) return emptyList()
+        return try {
+            parseFilterRulesArray(JSONArray(rawJson), legacyAlertMode = legacyAlertMode)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun parseFilterRulesArray(arr: JSONArray?, legacyAlertMode: Boolean = false): List<FilterRule> {
+        if (arr == null) return emptyList()
+        val result = mutableListOf<FilterRule>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val prompt = obj.optString("prompt").trim()
+            if (prompt.isEmpty()) continue
+            val priority = obj.optInt("priority", (i + 1) * 10).coerceIn(1, 9999)
+            val rawAction = obj.optString("action", "allow").trim().lowercase()
+            val action = when {
+                legacyAlertMode && rawAction == "allow" -> "alert"
+                rawAction == "inbox" -> "alert"
+                rawAction in VALID_FILTER_ACTIONS -> rawAction
+                else -> "allow"
+            }
+            val id = obj.optString("id").trim().ifEmpty { filterRuleIdFor(priority, action, prompt) }
+            val name = obj.optString("name").trim().ifEmpty { "Rule #$priority" }
+            val enabled = obj.optBoolean("enabled", true)
+            val feedsArr = obj.optJSONArray("feeds")
+            val feeds = if (feedsArr != null) (0 until feedsArr.length()).map { feedsArr.getString(it) } else emptyList()
+            val threshold = obj.optDouble("threshold", 0.75).coerceIn(0.1, 0.99)
+            val chArr = obj.optJSONArray("channels")
+            val channels = if (action == "alert") {
+                if (rawAction == "inbox") {
+                    emptyList()
+                } else if (chArr != null) {
+                    (0 until chArr.length()).map { chArr.getString(it) }
+                } else {
+                    listOf("fcm", "webhook")
+                }
+            } else {
+                emptyList()
+            }
+            result.add(
+                FilterRule(
+                    id = id,
+                    priority = priority,
+                    name = name,
+                    action = action,
+                    prompt = prompt,
+                    enabled = enabled,
+                    feeds = feeds,
+                    threshold = threshold,
+                    channels = channels,
+                ),
+            )
+        }
+        return result.sortedWith(compareBy<FilterRule> { it.priority }.thenBy { it.id })
     }
 
     internal fun encodeCustomFeeds(feeds: List<CustomFeed>): String {
@@ -116,16 +231,64 @@ object FeedApi {
         }
         val regionVal = if (json.isNull("region")) null else json.optString("region").takeIf { it.isNotBlank() }
         val customFeeds = parseCustomFeedsArray(json.optJSONArray("customFeeds"))
+
+        var filteringRules = parseFilterRulesArray(json.optJSONArray("filteringRules"))
+        var defaultRuleAction = normalizeDefaultAction(
+            if (json.isNull("defaultRuleAction")) null else json.optString("defaultRuleAction"),
+        )
+
+        // Backwards-compatible migration if server returned an unmigrated legacy document
+        if (filteringRules.isEmpty() && !json.has("filteringRules")) {
+            val migrated = mutableListOf<FilterRule>()
+            if (json.optBoolean("alertsEnabled", false)) {
+                val legacyAlertRules = parseFilterRulesArray(json.optJSONArray("alertRules"), legacyAlertMode = true)
+                if (legacyAlertRules.isNotEmpty()) {
+                    migrated.addAll(legacyAlertRules)
+                } else {
+                    val legacyPrompt = json.optString("alertPrompt", "").trim()
+                    if (legacyPrompt.isNotEmpty()) {
+                        migrated.add(
+                            FilterRule(
+                                id = filterRuleIdFor(100, "alert", legacyPrompt),
+                                priority = 100,
+                                name = "Alert rule",
+                                action = "alert",
+                                prompt = legacyPrompt,
+                                channels = listOf("fcm", "webhook"),
+                            ),
+                        )
+                    }
+                }
+            }
+            if (json.optBoolean("personalizationEnabled", false)) {
+                val pPrompt = json.optString("personalizationPrompt", "").trim()
+                if (pPrompt.isNotEmpty()) {
+                    val prio = ((migrated.maxOfOrNull { it.priority } ?: 100) + 100).coerceAtMost(9999)
+                    migrated.add(
+                        FilterRule(
+                            id = filterRuleIdFor(prio, "allow", pPrompt),
+                            priority = prio,
+                            name = "Personalization",
+                            action = "allow",
+                            prompt = pPrompt,
+                        ),
+                    )
+                    defaultRuleAction = "deny"
+                }
+            }
+            filteringRules = migrated.sortedWith(compareBy<FilterRule> { it.priority }.thenBy { it.id })
+        }
+
         return UserPreferences(
-            personalizationEnabled = json.optBoolean("personalizationEnabled", false),
-            personalizationPrompt = json.optString("personalizationPrompt", ""),
             selectedFeeds = feeds,
             batchSize = json.optInt("batchSize", 5),
             loadOnStart = json.optBoolean("loadOnStart", false),
             showDiagnostics = json.optBoolean("showDiagnostics", true),
             debugMode = json.optBoolean("debugMode", false),
-            alertsEnabled = json.optBoolean("alertsEnabled", false),
-            alertPrompt = json.optString("alertPrompt", ""),
+            filteringRules = filteringRules,
+            defaultRuleAction = defaultRuleAction,
+            webhookEnabled = json.optBoolean("webhookEnabled", false),
+            webhookUrl = json.optString("webhookUrl", ""),
             region = regionVal,
             customFeeds = customFeeds,
         )
@@ -143,6 +306,9 @@ object FeedApi {
         prompt = o.optString("prompt"),
         createdAt = o.optString("createdAt"),
         read = o.optBoolean("read", false),
+        rulePriority = if (o.isNull("rulePriority")) null else o.optInt("rulePriority"),
+        ruleName = o.str("ruleName"),
+        ruleAction = o.str("ruleAction"),
     )
 
     internal fun parseAlertsResponse(json: JSONObject): AlertsResponse {
@@ -187,14 +353,14 @@ object FeedApi {
         conn.doOutput = true
         try {
             val payload = JSONObject().apply {
-                put("personalizationEnabled", prefs.personalizationEnabled)
-                put("personalizationPrompt", prefs.personalizationPrompt)
                 put("batchSize", prefs.batchSize)
                 put("loadOnStart", prefs.loadOnStart)
                 put("showDiagnostics", prefs.showDiagnostics)
                 put("debugMode", prefs.debugMode)
-                put("alertsEnabled", prefs.alertsEnabled)
-                put("alertPrompt", prefs.alertPrompt)
+                put("filteringRules", JSONArray(encodeFilterRules(prefs.filteringRules)))
+                put("defaultRuleAction", normalizeDefaultAction(prefs.defaultRuleAction))
+                put("webhookEnabled", prefs.webhookEnabled)
+                put("webhookUrl", prefs.webhookUrl)
                 put(
                     "customFeeds",
                     JSONArray().apply {
@@ -436,5 +602,8 @@ object FeedApi {
         fetchMs = o.optLong("fetch_ms"),
         cached = o.optBoolean("cached"),
         llmMs = o.optLong("llm_ms"),
+        filterAction = o.str("filter_action"),
+        matchedRuleName = o.str("matched_rule_name"),
+        matchedRulePriority = if (o.isNull("matched_rule_priority")) null else o.optInt("matched_rule_priority"),
     )
 }

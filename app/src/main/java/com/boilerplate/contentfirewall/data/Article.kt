@@ -16,14 +16,20 @@ data class Article(
     val fetchMs: Long,
     val cached: Boolean,
     val llmMs: Long,
+    val filterAction: String? = null,
+    val matchedRuleName: String? = null,
+    val matchedRulePriority: Int? = null,
 ) {
-    // Without a filter every article that didn't error counts as matched.
-    fun isMatched(filtered: Boolean): Boolean = if (filtered) matches == true else error == null
+    // Denied articles are always hidden. Otherwise, without an active filter every non-error article matches.
+    fun isMatched(filtered: Boolean): Boolean {
+        if (filterAction == "deny") return false
+        return if (filtered) matches == true else error == null
+    }
 }
 
 val SENTIMENTS = listOf("positive", "neutral", "negative")
 
-// Only items matching the effective filter (personalization and/or search filter) are shown.
+// Only items allowed/alerted by the filtering rules (and matching any search filter) are shown.
 // Selected sentiments (if any) are ORed together.
 fun passesFilters(article: Article, filtered: Boolean, activeSentiments: Set<String>): Boolean {
     val matchesCriteria = article.isMatched(filtered)

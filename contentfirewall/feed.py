@@ -51,6 +51,16 @@ def validate_custom_feed_url(raw_url: str) -> str:
     return url
 
 
+def validate_webhook_url(raw_url: str) -> str:
+    """Validate a user-configured alert webhook URL (SSRF-safe and non-government)."""
+    from . import extract
+
+    url = validate_custom_feed_url(raw_url)
+    if extract.is_government_url(url):
+        raise ValueError("Government domains cannot be used as webhook destinations")
+    return url
+
+
 def normalize_custom_feeds(raw_feeds: object) -> list[dict[str, str]]:
     """Validate, deduplicate, and normalize a list of user-defined custom RSS feeds."""
     if raw_feeds is None:

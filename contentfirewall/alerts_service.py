@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 
-from . import alerts, fcm, sentiment
+from . import alerts, channels, event_bus, fcm, relay, sentiment
 from .auth import require_oidc_invoker
 from .cache import ArticleCache, SessionArticleCache
 from .cloud_config import get_cloud_config
@@ -29,6 +29,8 @@ def create_alerts_app(
     db_client: Any = None,
     fcm_sender: Callable[[str, dict], fcm.DeliveryResult] | None = None,
     require_auth: bool | None = None,
+    bus: event_bus.EventBus | None = None,
+    http_post: Callable[..., Any] | None = None,
 ) -> FastAPI:
     selected_provider = provider or os.environ.get("PROVIDER", "openai")
     selected_provider, resolved_model = select_provider(selected_provider, model, ollama_url)
@@ -45,6 +47,72 @@ def create_alerts_app(
     @app.get("/")
     def health():
         return {"status": "ok", "service": "contentfirewall-alerts"}
+
+    @app.post("/tasks/relay-feeds")
+    async def relay_feeds_task(request: Request):
+        max_per_feed = None
+        try:
+            raw = await request.body()
+            if raw:
+                body = await request.json()
+                if isinstance(body, dict) and body.get("maxPerFeed"):
+                    max_per_feed = int(body["maxPerFeed"])
+        except Exception:
+            pass
+
+        return relay.relay_all_feeds(
+            db_client=db_client,
+            bus=bus,
+            cache=article_cache,
+            max_per_feed=max_per_feed,
+        )
+
+    @app.post("/pubsub/articles")
+    async def pubsub_articles_push(request: Request):
+        try:
+            envelope = await request.json()
+            payload, _ = event_bus.decode_pubsub_push_envelope(envelope)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid Pub/Sub push message: {exc}")
+
+        return relay.process_ingested_article_event(
+            payload,
+            provider=selected_provider,
+            model=resolved_model,
+            ollama_url=ollama_url,
+            db_client=db_client,
+            bus=bus,
+            fcm_sender=fcm_sender,
+            http_post=http_post,
+        )
+
+    @app.post("/pubsub/channels/fcm")
+    async def pubsub_channel_fcm_push(request: Request):
+        try:
+            envelope = await request.json()
+            payload, _ = event_bus.decode_pubsub_push_envelope(envelope)
+            return channels.deliver_fcm_channel(
+                payload,
+                db_client=db_client,
+                fcm_sender=fcm_sender,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/pubsub/channels/webhook")
+    async def pubsub_channel_webhook_push(request: Request):
+        try:
+            envelope = await request.json()
+            payload, _ = event_bus.decode_pubsub_push_envelope(envelope)
+            return channels.deliver_webhook_channel(
+                payload,
+                db_client=db_client,
+                http_post=http_post,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except channels.WebhookDeliveryError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
 
     @app.post("/tasks/evaluate-user")
     async def evaluate_user_task(request: Request):
@@ -69,6 +137,7 @@ def create_alerts_app(
             db_client=db_client,
             fcm_sender=fcm_sender,
             force=force,
+            bus=bus,
         )
 
     @app.post("/tasks/evaluate-all")

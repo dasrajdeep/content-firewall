@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 import requests
 
-from . import decisions, fcm, feed, firestore_db, pipeline, sentiment
+from . import acl, channels, decisions, event_bus, fcm, feed, firestore_db, pipeline, sentiment
 from .cache import ArticleCache, SessionArticleCache
 from .cloud_config import get_cloud_config
 
@@ -62,15 +62,14 @@ def compute_article_eval_id(link: str, prompt_hash: str) -> str:
 
 def should_trigger_alert_evaluation(previous_prefs: dict, new_prefs: dict) -> bool:
     """Return True if a preferences update should trigger an alert evaluation."""
-    if not new_prefs.get("alertsEnabled"):
-        return False
-    new_prompt = (new_prefs.get("alertPrompt") or "").strip()
-    if not new_prompt:
+    new_rules, new_default = acl.effective_filtering_policy(new_prefs)
+    if not acl.has_alert_rules(new_rules, new_default):
         return False
 
-    if not previous_prefs.get("alertsEnabled"):
+    prev_rules, prev_default = acl.effective_filtering_policy(previous_prefs)
+    if not acl.has_alert_rules(prev_rules, prev_default):
         return True
-    if (previous_prefs.get("alertPrompt") or "").strip() != new_prompt:
+    if acl.compute_policy_hash(prev_rules, prev_default) != acl.compute_policy_hash(new_rules, new_default):
         return True
 
     prev_feeds = sorted(previous_prefs.get("selectedFeeds") or [])
@@ -305,6 +304,127 @@ def _analyze_entries_with_decisions(
     return results
 
 
+def _evaluate_entry_with_acl_decisions(
+    entry: feed.Entry,
+    rules: list[dict[str, Any]],
+    default_action: str,
+    cache: ArticleCache | SessionArticleCache | None,
+    decision_model: str,
+    summary_model: str,
+    push_threshold: float,
+    inbox_threshold: float,
+) -> dict:
+    """Evaluate one entry against ordered ACL filtering rules using Decisions API (first-match-wins)."""
+    if len(rules) == 1 and rules[0].get("id") == "legacy_alert" and default_action != "alert":
+        res = _evaluate_entry_with_decision_model(
+            entry,
+            rules[0]["prompt"],
+            cache,
+            decision_model,
+            summary_model,
+            push_threshold,
+            inbox_threshold,
+        )
+        res["rule"] = rules[0]
+        res["channels"] = list(rules[0].get("channels") or acl.VALID_CHANNELS)
+        return res
+
+    article, fetch_ms, cached = pipeline._article_text(entry.link, cache)
+    result, text = pipeline._prepare_entry(entry, article, fetch_ms, cached)
+    try:
+        if rules:
+            batch = decisions.evaluate_article_for_rules(
+                text,
+                [(r["id"], r["prompt"]) for r in rules],
+                model=decision_model,
+            )
+            scores = batch.get("rules") or {}
+            sentiment_val = batch.get("sentiment")
+            score_val = batch.get("score")
+            used_model = batch.get("decisionModel")
+        else:
+            scores = {}
+            sentiment_val = "neutral"
+            score_val = 0.0
+            used_model = decision_model
+
+        verdict = acl.evaluate_filtering_acl(
+            rules,
+            scores,
+            default_action=default_action,
+            inbox_threshold=inbox_threshold,
+        )
+        matched_rule = verdict.get("rule")
+        prob = float(verdict.get("matchProbability", 0.0))
+        urgency = str(verdict.get("urgency") or "medium")
+        result["matchProbability"] = prob
+        result["sentiment"] = sentiment_val
+        result["score"] = score_val
+        result["urgency"] = urgency
+        result["urgencyScore"] = verdict.get("urgencyScore")
+        result["decisionModel"] = used_model
+        result["deliveryTier"] = verdict["deliveryTier"]
+        result["matches"] = bool(verdict["shouldAlert"])
+        result["rule"] = matched_rule
+        result["channels"] = list(verdict.get("channels") or [])
+
+        if result["matches"] and matched_rule is not None:
+            summary_prompt = matched_rule.get("prompt") or "breaking news alert"
+            summary = decisions.summarize_alert_match(
+                text,
+                entry.title,
+                summary_prompt,
+                model=summary_model,
+            )
+            if not summary:
+                snippet = pipeline._strip_tags(entry.summary or "")
+                summary = snippet[:240] if snippet else entry.title
+            result["summary"] = summary
+            if matched_rule.get("isDefault") or matched_rule.get("id") == acl.DEFAULT_RULE_ID:
+                result["rationale"] = f"Default rule (ALERT) \u00b7 Urgency: {urgency}"
+            else:
+                result["rationale"] = (
+                    f"Rule #{matched_rule['priority']} ({matched_rule['name']}) \u00b7 "
+                    f"Match confidence {round(prob * 100)}% \u00b7 Urgency: {urgency}"
+                )
+    except decisions.DecisionError as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def _analyze_entries_with_acl_decisions(
+    entries: list[feed.Entry],
+    rules: list[dict[str, Any]],
+    default_action: str,
+    cache: ArticleCache | SessionArticleCache | None,
+    decision_model: str,
+    summary_model: str,
+    push_threshold: float,
+    inbox_threshold: float,
+) -> list[dict]:
+    if not entries:
+        return []
+    results: list[dict] = []
+    with ThreadPoolExecutor(max_workers=pipeline.FETCH_WORKERS) as pool:
+        futures = [
+            pool.submit(
+                _evaluate_entry_with_acl_decisions,
+                entry,
+                rules,
+                default_action,
+                cache,
+                decision_model,
+                summary_model,
+                push_threshold,
+                inbox_threshold,
+            )
+            for entry in entries
+        ]
+        for future in as_completed(futures):
+            results.append(future.result())
+    return results
+
+
 def evaluate_user_alerts(
     user_id: str,
     *,
@@ -320,13 +440,20 @@ def evaluate_user_alerts(
     use_decision_model: bool | None = None,
     push_threshold: float | None = None,
     inbox_threshold: float | None = None,
+    bus: event_bus.EventBus | None = None,
 ) -> dict:
-    """Pull RSS feeds for a user, run the alert decision filter, persist alerts, and send FCM pushes."""
+    """Pull RSS feeds (and 30d archive) for a user, run ACL alert filter, persist alerts, and dispatch channels."""
     prefs = firestore_db.get_user_preferences(user_id, client=db_client)
-    alerts_enabled = bool(prefs.get("alertsEnabled"))
-    alert_prompt = (prefs.get("alertPrompt") or "").strip()
+    resolved_push_threshold = (
+        push_threshold
+        if push_threshold is not None
+        else _float_config("ALERT_PUSH_THRESHOLD", decisions.DEFAULT_PUSH_THRESHOLD)
+    )
+    active_rules, default_action = acl.effective_filtering_policy(
+        prefs, default_threshold=resolved_push_threshold
+    )
 
-    if not alerts_enabled or not alert_prompt:
+    if not acl.has_alert_rules(active_rules, default_action):
         return {
             "userId": user_id,
             "status": "skipped",
@@ -350,11 +477,6 @@ def evaluate_user_alerts(
     notif_cap = max_notifications or _int_config(
         "ALERT_MAX_NOTIFICATIONS_PER_RUN", DEFAULT_MAX_NOTIFICATIONS_PER_RUN, minimum=1, maximum=20
     )
-    resolved_push_threshold = (
-        push_threshold
-        if push_threshold is not None
-        else _float_config("ALERT_PUSH_THRESHOLD", decisions.DEFAULT_PUSH_THRESHOLD)
-    )
     resolved_inbox_threshold = min(
         resolved_push_threshold,
         inbox_threshold
@@ -368,13 +490,37 @@ def evaluate_user_alerts(
     )
     decision_model = get_cloud_config("ALERT_DECISION_MODEL") or decisions.DEFAULT_DECISION_MODEL
 
-    prompt_hash = compute_prompt_hash(alert_prompt)
+    prompt_hash = acl.compute_policy_hash(active_rules, default_action)
     sources = resolve_feed_sources(
         prefs.get("selectedFeeds"),
         prefs.get("region"),
         prefs.get("customFeeds"),
     )
     entries = feed.fetch_merged_entries(sources, limit=scan_limit, offset=0)
+
+    # Retroactive 30-day backfill: merge retained articles from Firestore archive for the user's feeds
+    source_urls = {url for _, url in sources}
+    seen_links = {entry.link.strip() for entry in entries if entry.link}
+    if len(entries) < scan_limit and source_urls:
+        archived = firestore_db.list_recent_ingested_articles(
+            source_urls,
+            limit=scan_limit - len(entries),
+            client=db_client,
+        )
+        for doc in archived:
+            arch_link = str(doc.get("link") or "").strip()
+            if not arch_link or arch_link in seen_links:
+                continue
+            seen_links.add(arch_link)
+            entries.append(
+                feed.Entry(
+                    title=str(doc.get("title") or ""),
+                    link=arch_link,
+                    published=str(doc.get("published") or ""),
+                    source=str(doc.get("source") or ""),
+                    summary=str(doc.get("summary") or doc.get("text") or ""),
+                )
+            )
 
     pending_entries: list[feed.Entry] = []
     skipped_cached = 0
@@ -388,9 +534,10 @@ def evaluate_user_alerts(
         pending_entries.append(entry)
 
     if decision_enabled and selected_provider == "openai":
-        analyzed = _analyze_entries_with_decisions(
+        analyzed = _analyze_entries_with_acl_decisions(
             pending_entries,
-            alert_prompt,
+            active_rules,
+            default_action,
             article_cache,
             decision_model,
             resolved_model,
@@ -398,14 +545,22 @@ def evaluate_user_alerts(
             resolved_inbox_threshold,
         )
     else:
+        primary_rule = next(
+            (r for r in active_rules if r.get("action") == "alert"),
+            active_rules[0] if active_rules else acl.default_rule_descriptor(default_action),
+        )
+        primary_prompt = primary_rule.get("prompt") or "breaking news"
         analyzed = _analyze_entries(
             pending_entries,
             selected_provider,
             resolved_model,
             ollama_url,
-            alert_prompt,
+            primary_prompt,
             article_cache,
         )
+        for item in analyzed:
+            item.setdefault("rule", primary_rule)
+            item.setdefault("channels", list(primary_rule.get("channels") or acl.VALID_CHANNELS))
 
     tokens: list[str] | None = None
     matched_count = 0
@@ -440,6 +595,10 @@ def evaluate_user_alerts(
             continue
 
         matched_count += 1
+        matched_rule = result.get("rule") or (
+            active_rules[0] if active_rules else acl.default_rule_descriptor(default_action)
+        )
+        rule_channels = list(result.get("channels") if result.get("channels") is not None else matched_rule.get("channels") or acl.VALID_CHANNELS)
         delivery_tier = str(result.get("deliveryTier") or "push")
         initial_push_status = "inbox_only" if delivery_tier == "inbox_only" else "pending"
         alert_payload = {
@@ -453,8 +612,13 @@ def evaluate_user_alerts(
             "score": result.get("score"),
             "rationale": result.get("rationale"),
             "image": result.get("image"),
-            "prompt": alert_prompt,
+            "prompt": matched_rule.get("prompt") or "",
             "promptHash": prompt_hash,
+            "ruleId": matched_rule.get("id"),
+            "rulePriority": matched_rule.get("priority"),
+            "ruleName": matched_rule.get("name"),
+            "ruleAction": matched_rule.get("action"),
+            "channels": rule_channels,
             "matchProbability": result.get("matchProbability"),
             "urgency": result.get("urgency"),
             "urgencyScore": result.get("urgencyScore"),
@@ -477,45 +641,77 @@ def evaluate_user_alerts(
             firestore_db.update_alert_push_status(user_id, eval_id, "capped", client=db_client)
             continue
 
-        if tokens is None:
-            tokens = firestore_db.list_device_tokens(user_id, client=db_client)
-
-        if not tokens:
-            firestore_db.update_alert_push_status(user_id, eval_id, "no_tokens", client=db_client)
+        resolved_bus = bus if bus is not None else event_bus.get_event_bus()
+        if resolved_bus is not None and fcm_sender is None:
+            wire_alert = {k: v for k, v in alert_record.items() if k != "expiresAt"}
+            resolved_bus.publish(
+                event_bus.alerts_matched_topic_name(),
+                {
+                    "userId": user_id,
+                    "deliveryTier": delivery_tier,
+                    "channels": rule_channels,
+                    "alert": wire_alert,
+                },
+                key=f"{user_id}:{eval_id}",
+                attributes={"eventType": "AlertMatched", "deliveryTier": delivery_tier},
+            )
+            notifications_sent += 1
             continue
 
-        any_sent = False
-        stale_tokens: list[str] = []
-        for token in list(tokens):
-            delivery = send_fn(token, alert_record)
-            if delivery.ok:
-                any_sent = True
-            elif delivery.unregistered:
-                stale_tokens.append(token)
+        if "fcm" in rule_channels:
+            if tokens is None:
+                tokens = firestore_db.list_device_tokens(user_id, client=db_client)
+
+            if not tokens:
+                firestore_db.update_alert_push_status(user_id, eval_id, "no_tokens", client=db_client)
             else:
-                logger.warning(
-                    "FCM push failed for user=%s alert=%s: %s",
-                    user_id,
-                    eval_id,
-                    delivery.error,
+                any_sent = False
+                stale_tokens: list[str] = []
+                for token in list(tokens):
+                    delivery = send_fn(token, alert_record)
+                    if delivery.ok:
+                        any_sent = True
+                    elif delivery.unregistered:
+                        stale_tokens.append(token)
+                    else:
+                        logger.warning(
+                            "FCM push failed for user=%s alert=%s: %s",
+                            user_id,
+                            eval_id,
+                            delivery.error,
+                        )
+
+                for stale in stale_tokens:
+                    firestore_db.unregister_device_token(user_id, stale, client=db_client)
+                    if stale in tokens:
+                        tokens.remove(stale)
+
+                if any_sent:
+                    notifications_sent += 1
+                    firestore_db.update_alert_push_status(
+                        user_id,
+                        eval_id,
+                        "sent",
+                        sent_at=datetime.now(timezone.utc).isoformat(),
+                        client=db_client,
+                    )
+                else:
+                    firestore_db.update_alert_push_status(user_id, eval_id, "failed", client=db_client)
+
+        # Direct webhook delivery fallback when running without an EventBus
+        if "webhook" in rule_channels and prefs.get("webhookEnabled") and prefs.get("webhookUrl"):
+            try:
+                channels.deliver_webhook_channel(
+                    {
+                        "userId": user_id,
+                        "deliveryTier": delivery_tier,
+                        "channels": rule_channels,
+                        "alert": alert_record,
+                    },
+                    db_client=db_client,
                 )
-
-        for stale in stale_tokens:
-            firestore_db.unregister_device_token(user_id, stale, client=db_client)
-            if stale in tokens:
-                tokens.remove(stale)
-
-        if any_sent:
-            notifications_sent += 1
-            firestore_db.update_alert_push_status(
-                user_id,
-                eval_id,
-                "sent",
-                sent_at=datetime.now(timezone.utc).isoformat(),
-                client=db_client,
-            )
-        else:
-            firestore_db.update_alert_push_status(user_id, eval_id, "failed", client=db_client)
+            except Exception as exc:
+                logger.warning("Direct webhook delivery failed for user=%s alert=%s: %s", user_id, eval_id, exc)
 
     now_iso = datetime.now(timezone.utc).isoformat()
     firestore_db.update_user_alert_state(

@@ -57,6 +57,8 @@ def build_alert_message(token: str, alert: dict) -> dict:
         "score": score_str,
         "urgency": str(alert.get("urgency") or ""),
         "matchProbability": prob_str,
+        "ruleName": str(alert.get("ruleName") or "")[:80],
+        "rulePriority": str(alert.get("rulePriority") or ""),
         "published": str(alert.get("published") or "")[:120],
         "createdAt": str(alert.get("createdAt") or "")[:64],
     }

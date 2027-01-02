@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from . import alerts, feed, sentiment
+from . import acl, alerts, feed, sentiment
 from .auth import AuthenticatedUser, require_authenticated_user, verify_google_id_token
 from .cache import ArticleCache, SessionArticleCache
 from .firestore_db import (
@@ -168,16 +168,10 @@ def create_app(
     ):
         raw_hint = (hint or "").strip() or None
 
-        # Apply stored user personalization prompt
+        # Apply unified ACL Filtering Rules (consolidating personalization & alerting)
         user_prefs = get_user_preferences(user.user_id)
-        if user_prefs.get("personalizationEnabled") and user_prefs.get("personalizationPrompt"):
-            p_prompt = user_prefs["personalizationPrompt"].strip()
-            if p_prompt:
-                hint = f"{p_prompt}; specifically: {raw_hint}" if raw_hint else p_prompt
-            else:
-                hint = raw_hint
-        else:
-            hint = raw_hint
+        filtering_rules, default_rule_action = acl.effective_filtering_policy(user_prefs)
+        hint = raw_hint
         # An explicit --feed-url wins; otherwise use the client's regional edition.
         url = feed_url or feed.feed_url_for(region)
         custom_feed_map = {
@@ -185,6 +179,9 @@ def create_app(
             for item in (user_prefs.get("customFeeds") or [])
             if isinstance(item, dict) and item.get("id") and item.get("url")
         }
+        feed_id_to_url = {"google": url}
+        for cf_id, (_, cf_url) in custom_feed_map.items():
+            feed_id_to_url[cf_id] = cf_url
         sources = None
         if feeds is not None:
             ids = list(dict.fromkeys(feeds.split(",")))
@@ -208,7 +205,12 @@ def create_app(
 
         def stream():
             try:
-                kwargs = {"provider": selected_provider}
+                kwargs: dict[str, Any] = {
+                    "provider": selected_provider,
+                    "filtering_rules": filtering_rules,
+                    "default_rule_action": default_rule_action,
+                    "feed_id_to_url": feed_id_to_url,
+                }
                 if sources is not None:
                     kwargs["feed_sources"] = sources
                 # Send an immediate heartbeat comment so client connections never idle or abort while scraping

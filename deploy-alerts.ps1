@@ -1,5 +1,6 @@
 # PowerShell deployment script for the dedicated Content Firewall Alerts Cloud Run service,
-# Cloud Tasks queue, cross-project FCM IAM binding, and Cloud Scheduler polling job.
+# Cloud Pub/Sub 30-day event bus + OIDC push subscriptions + DLQ, Firestore 30-day TTLs,
+# Cloud Tasks queue, cross-project FCM IAM binding, and Cloud Scheduler relay job.
 $ErrorActionPreference = "Stop"
 
 # Load local untracked cloud.config (environment variables take precedence)
@@ -38,6 +39,77 @@ function Get-ConfigValue {
     return $Default
 }
 
+function Ensure-PubSubTopic {
+    param(
+        [string]$TopicName,
+        [string]$ProjectId,
+        [string]$RetentionDuration
+    )
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    gcloud pubsub topics describe $TopicName --project=$ProjectId 2>$null | Out-Null
+    $exists = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = $prevPref
+
+    if (-not $exists) {
+        gcloud pubsub topics create $TopicName `
+            --project=$ProjectId `
+            --message-retention-duration=$RetentionDuration
+    } else {
+        gcloud pubsub topics update $TopicName `
+            --project=$ProjectId `
+            --message-retention-duration=$RetentionDuration | Out-Null
+    }
+}
+
+function Ensure-PubSubPushSubscription {
+    param(
+        [string]$SubName,
+        [string]$TopicName,
+        [string]$PushEndpoint,
+        [string]$ProjectId,
+        [string]$SaEmail,
+        [string]$Audience,
+        [string]$DlqTopic,
+        [string]$PubSubServiceAgent
+    )
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    gcloud pubsub subscriptions describe $SubName --project=$ProjectId 2>$null | Out-Null
+    $exists = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = $prevPref
+
+    if (-not $exists) {
+        gcloud pubsub subscriptions create $SubName `
+            --project=$ProjectId `
+            --topic=$TopicName `
+            --push-endpoint=$PushEndpoint `
+            --push-auth-service-account=$SaEmail `
+            --push-auth-token-audience=$Audience `
+            --ack-deadline=180 `
+            --min-retry-delay=10s `
+            --max-retry-delay=600s `
+            --dead-letter-topic=$DlqTopic `
+            --max-delivery-attempts=5
+    } else {
+        gcloud pubsub subscriptions update $SubName `
+            --project=$ProjectId `
+            --push-endpoint=$PushEndpoint `
+            --push-auth-service-account=$SaEmail `
+            --push-auth-token-audience=$Audience `
+            --ack-deadline=180 `
+            --min-retry-delay=10s `
+            --max-retry-delay=600s `
+            --dead-letter-topic=$DlqTopic `
+            --max-delivery-attempts=5 | Out-Null
+    }
+
+    gcloud pubsub subscriptions add-iam-policy-binding $SubName `
+        --project=$ProjectId `
+        --member=$PubSubServiceAgent `
+        --role="roles/pubsub.subscriber" 2>$null | Out-Null
+}
+
 $RAW_PROJECT = Get-ConfigValue "GCP_PROJECT"
 if (-not $RAW_PROJECT) {
     $RAW_PROJECT = (gcloud config get-value project 2>$null)
@@ -69,6 +141,11 @@ $MAX_NOTIFS = Get-ConfigValue "ALERT_MAX_NOTIFICATIONS_PER_RUN" "5"
 $DECISION_MODEL = Get-ConfigValue "ALERT_DECISION_MODEL" "gpt-6-luna"
 $PUSH_THRESHOLD = Get-ConfigValue "ALERT_PUSH_THRESHOLD" "0.75"
 $INBOX_THRESHOLD = Get-ConfigValue "ALERT_INBOX_THRESHOLD" "0.55"
+$EVENT_BUS_BACKEND = Get-ConfigValue "EVENT_BUS_BACKEND" "pubsub"
+$RETENTION_DAYS = Get-ConfigValue "RETENTION_DAYS" "30"
+$TOPIC_ARTICLES = Get-ConfigValue "PUBSUB_TOPIC_ARTICLES" "contentfirewall-articles"
+$TOPIC_MATCHED = Get-ConfigValue "PUBSUB_TOPIC_ALERTS_MATCHED" "contentfirewall-alerts-matched"
+$TOPIC_DLQ = Get-ConfigValue "PUBSUB_TOPIC_ALERTS_DLQ" "contentfirewall-alerts-dlq"
 
 $Missing = @()
 if (-not $FIRESTORE_DATABASE) { $Missing += "FIRESTORE_DATABASE" }
@@ -80,13 +157,15 @@ if ($Missing.Count -gt 0) {
 
 $SA_EMAIL = "${PROJECT_NUM}-compute@developer.gserviceaccount.com"
 $SERVICE_ACCOUNT = "serviceAccount:$SA_EMAIL"
+$PUBSUB_SA = "serviceAccount:service-${PROJECT_NUM}@gcp-sa-pubsub.iam.gserviceaccount.com"
+$RETENTION_DURATION = "${RETENTION_DAYS}d"
 
-Write-Host "==> Deploying $ALERTS_SERVICE_NAME to Google Cloud Run..." -ForegroundColor Cyan
+Write-Host "==> Deploying $ALERTS_SERVICE_NAME & Pub/Sub Event Bus..." -ForegroundColor Cyan
 Write-Host "    Project ID:     $PROJECT_ID ($PROJECT_NUM)"
 Write-Host "    Region:         $REGION"
-Write-Host "    Firestore DB:   $FIRESTORE_DATABASE"
+Write-Host "    Firestore DB:   $FIRESTORE_DATABASE (TTL: ${RETENTION_DAYS}d)"
 Write-Host "    FCM Project:    $FCM_PROJECT_ID"
-Write-Host "    Tasks Queue:    $CLOUD_TASKS_QUEUE"
+Write-Host "    Event Bus:      $EVENT_BUS_BACKEND ($TOPIC_ARTICLES, $TOPIC_MATCHED, DLQ: $TOPIC_DLQ)"
 Write-Host "    Schedule:       $ALERTS_SCHEDULE"
 
 # 1. Enable Required Google Cloud APIs
@@ -99,10 +178,11 @@ gcloud services enable `
     artifactregistry.googleapis.com `
     cloudtasks.googleapis.com `
     cloudscheduler.googleapis.com `
+    pubsub.googleapis.com `
     --project=$PROJECT_ID
 
 # 2. Grant IAM bindings
-Write-Host "`n==> Configuring IAM permissions for $SA_EMAIL..." -ForegroundColor Cyan
+Write-Host "`n==> Configuring IAM permissions for $SA_EMAIL and Pub/Sub service agent..." -ForegroundColor Cyan
 gcloud secrets add-iam-policy-binding $OPENAI_SECRET_NAME `
     --member=$SERVICE_ACCOUNT `
     --role="roles/secretmanager.secretAccessor" `
@@ -118,10 +198,20 @@ gcloud projects add-iam-policy-binding $PROJECT_ID `
     --role="roles/cloudtasks.enqueuer" `
     --condition=None 2>$null | Out-Null
 
+gcloud projects add-iam-policy-binding $PROJECT_ID `
+    --member=$SERVICE_ACCOUNT `
+    --role="roles/pubsub.publisher" `
+    --condition=None 2>$null | Out-Null
+
 gcloud iam service-accounts add-iam-policy-binding $SA_EMAIL `
     --member=$SERVICE_ACCOUNT `
     --role="roles/iam.serviceAccountUser" `
     --project=$PROJECT_ID 2>$null | Out-Null
+
+gcloud projects add-iam-policy-binding $PROJECT_ID `
+    --member=$PUBSUB_SA `
+    --role="roles/iam.serviceAccountTokenCreator" `
+    --condition=None 2>$null | Out-Null
 
 Write-Host "    IAM bindings confirmed." -ForegroundColor Green
 
@@ -143,7 +233,35 @@ if (-not $queueExists) {
     Write-Host "    Queue '$CLOUD_TASKS_QUEUE' already exists." -ForegroundColor Green
 }
 
-# 4. Deploy dedicated Alerts Cloud Run service (IAM-protected + app-level OIDC defense-in-depth)
+# 4. Ensure Pub/Sub Topics exist with 30-day message retention
+Write-Host "`n==> Ensuring Pub/Sub topics with $RETENTION_DURATION retention..." -ForegroundColor Cyan
+Ensure-PubSubTopic -TopicName $TOPIC_ARTICLES -ProjectId $PROJECT_ID -RetentionDuration $RETENTION_DURATION
+Ensure-PubSubTopic -TopicName $TOPIC_MATCHED -ProjectId $PROJECT_ID -RetentionDuration $RETENTION_DURATION
+Ensure-PubSubTopic -TopicName $TOPIC_DLQ -ProjectId $PROJECT_ID -RetentionDuration $RETENTION_DURATION
+
+gcloud pubsub topics add-iam-policy-binding $TOPIC_DLQ `
+    --project=$PROJECT_ID `
+    --member=$PUBSUB_SA `
+    --role="roles/pubsub.publisher" 2>$null | Out-Null
+
+Write-Host "    Topics configured ($TOPIC_ARTICLES, $TOPIC_MATCHED, $TOPIC_DLQ)." -ForegroundColor Green
+
+# 5. Enable Firestore 30-day native TTL policies on expiresAt
+Write-Host "`n==> Enabling Firestore TTL policies on 'expiresAt'..." -ForegroundColor Cyan
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+foreach ($colGroup in @("ingested_articles", "alerts", "evaluated_articles")) {
+    gcloud firestore fields ttls update expiresAt `
+        --collection-group=$colGroup `
+        --database=$FIRESTORE_DATABASE `
+        --project=$PROJECT_ID `
+        --enable-ttl `
+        --async 2>$null | Out-Null
+}
+$ErrorActionPreference = $prevPref
+Write-Host "    Firestore TTL policies requested for ingested_articles, alerts, evaluated_articles." -ForegroundColor Green
+
+# 6. Deploy dedicated Alerts Cloud Run service (IAM-protected + app-level OIDC defense-in-depth)
 Write-Host "`n==> Building and deploying $ALERTS_SERVICE_NAME..." -ForegroundColor Cyan
 $EnvMap = [ordered]@{
     APP_MODULE                      = "contentfirewall.alerts_service:app"
@@ -156,6 +274,10 @@ $EnvMap = [ordered]@{
     ALERT_DECISION_MODEL            = $DECISION_MODEL
     ALERT_PUSH_THRESHOLD            = $PUSH_THRESHOLD
     ALERT_INBOX_THRESHOLD           = $INBOX_THRESHOLD
+    EVENT_BUS_BACKEND               = $EVENT_BUS_BACKEND
+    RETENTION_DAYS                  = $RETENTION_DAYS
+    PUBSUB_TOPIC_ARTICLES           = $TOPIC_ARTICLES
+    PUBSUB_TOPIC_ALERTS_MATCHED     = $TOPIC_MATCHED
     REQUIRE_OIDC_AUTH               = "true"
     ALLOWED_INVOKER_EMAILS          = $SA_EMAIL
 }
@@ -194,7 +316,7 @@ if (-not $ALERTS_URL) {
     exit 1
 }
 
-# 5. Grant Cloud Run invoker permission to the service account (for Cloud Tasks & Cloud Scheduler)
+# 7. Grant Cloud Run invoker permission to the service account (for Pub/Sub, Cloud Tasks, Scheduler)
 Write-Host "`n==> Granting roles/run.invoker on $ALERTS_SERVICE_NAME to $SA_EMAIL..." -ForegroundColor Cyan
 gcloud run services add-iam-policy-binding $ALERTS_SERVICE_NAME `
     --region=$REGION `
@@ -202,9 +324,43 @@ gcloud run services add-iam-policy-binding $ALERTS_SERVICE_NAME `
     --member=$SERVICE_ACCOUNT `
     --role="roles/run.invoker" 2>$null | Out-Null
 
-# 6. Create or update Cloud Scheduler polling job
+# 8. Configure OIDC-authenticated Pub/Sub Push Subscriptions
+Write-Host "`n==> Configuring Pub/Sub OIDC push subscriptions..." -ForegroundColor Cyan
+Ensure-PubSubPushSubscription `
+    -SubName "contentfirewall-articles-decision-sub" `
+    -TopicName $TOPIC_ARTICLES `
+    -PushEndpoint "${ALERTS_URL}/pubsub/articles" `
+    -ProjectId $PROJECT_ID `
+    -SaEmail $SA_EMAIL `
+    -Audience $ALERTS_URL `
+    -DlqTopic $TOPIC_DLQ `
+    -PubSubServiceAgent $PUBSUB_SA
+
+Ensure-PubSubPushSubscription `
+    -SubName "contentfirewall-alerts-fcm-sub" `
+    -TopicName $TOPIC_MATCHED `
+    -PushEndpoint "${ALERTS_URL}/pubsub/channels/fcm" `
+    -ProjectId $PROJECT_ID `
+    -SaEmail $SA_EMAIL `
+    -Audience $ALERTS_URL `
+    -DlqTopic $TOPIC_DLQ `
+    -PubSubServiceAgent $PUBSUB_SA
+
+Ensure-PubSubPushSubscription `
+    -SubName "contentfirewall-alerts-webhook-sub" `
+    -TopicName $TOPIC_MATCHED `
+    -PushEndpoint "${ALERTS_URL}/pubsub/channels/webhook" `
+    -ProjectId $PROJECT_ID `
+    -SaEmail $SA_EMAIL `
+    -Audience $ALERTS_URL `
+    -DlqTopic $TOPIC_DLQ `
+    -PubSubServiceAgent $PUBSUB_SA
+
+Write-Host "    Push subscriptions configured." -ForegroundColor Green
+
+# 9. Create or update Cloud Scheduler RSS relay job
 Write-Host "`n==> Configuring Cloud Scheduler job '$SCHEDULER_JOB_NAME' ($ALERTS_SCHEDULE)..." -ForegroundColor Cyan
-$TARGET_URI = "${ALERTS_URL}/tasks/evaluate-all"
+$TARGET_URI = "${ALERTS_URL}/tasks/relay-feeds"
 $prevPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 gcloud scheduler jobs describe $SCHEDULER_JOB_NAME --location=$REGION --project=$PROJECT_ID 2>$null | Out-Null
@@ -238,8 +394,8 @@ if ($jobExists) {
 }
 
 Write-Host "`n==================================================" -ForegroundColor Green
-Write-Host "==> Alerts service deployed successfully!" -ForegroundColor Green
+Write-Host "==> Alerts service & Pub/Sub Event Bus deployed!" -ForegroundColor Green
 Write-Host "==> Alerts Service URL: $ALERTS_URL" -ForegroundColor Green
-Write-Host "==> Scheduler Job:      $SCHEDULER_JOB_NAME ($ALERTS_SCHEDULE)" -ForegroundColor Green
-Write-Host "==> Next: run .\deploy-cloud-run.ps1 to wire ALERTS_SERVICE_URL into contentfirewall." -ForegroundColor Yellow
+Write-Host "==> Pub/Sub Topics:     $TOPIC_ARTICLES, $TOPIC_MATCHED, $TOPIC_DLQ ($RETENTION_DURATION)" -ForegroundColor Green
+Write-Host "==> Scheduler Job:      $SCHEDULER_JOB_NAME -> /tasks/relay-feeds ($ALERTS_SCHEDULE)" -ForegroundColor Green
 Write-Host "==================================================" -ForegroundColor Green
