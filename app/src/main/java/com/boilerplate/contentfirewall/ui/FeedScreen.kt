@@ -1121,8 +1121,18 @@ private fun ArticleCard(a: Article, filtered: Boolean, showDiagnostics: Boolean,
                     }
                 }
                 if (showDiagnostics) {
+                    val parts = buildList {
+                        a.feedFetchMs?.let { add("feed ${fmtMs(it)}") }
+                        add("article ${fmtMs(a.fetchMs)}${if (a.cached) " (cached)" else ""}")
+                        if (a.decisionMs != null || a.summaryMs != null) {
+                            a.decisionMs?.let { add("decision ${fmtMs(it)}") }
+                            a.summaryMs?.let { add("summary ${fmtMs(it)}") }
+                        } else {
+                            add("LLM ${fmtMs(a.llmMs)}")
+                        }
+                    }
                     Text(
-                        "fetch ${fmtMs(a.fetchMs)}${if (a.cached) " (cached)" else ""} \u00b7 LLM ${fmtMs(a.llmMs)}",
+                        parts.joinToString(" \u00b7 "),
                         fontSize = 11.sp,
                         color = Color.Gray,
                     )

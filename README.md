@@ -22,6 +22,8 @@ Content Firewall fetches news articles from Google News and user-configured RSS/
   - **OpenAI** (Cloud Run default): `gpt-6-luna` (`/v1/decisions`) for ACL triage + `gpt-4o-mini` (`/v1/responses`, `store=false`) for summaries.
   - **Google Gemini**: `gemini-3.8-flash` default.
   - **Ollama** (local CLI default): `gemma4:12b` (falls back to Gemini if unreachable at startup).
+- **Structured Latency Metrics**:
+  - Measures **feed fetch** (`feedFetchMs` / `feed_fetch_ms`), **decision evaluation** (`decisionMs` / `decision_ms`), and **summarization** (`summaryMs` / `summary_ms`) across the interactive feed, Pub/Sub relay/decision workers, Firestore alert records, Cloud Logging structured JSON (`jsonPayload.metricEvent`), and the Android diagnostics UI.
 - **Hardened Authentication**:
   - `contentfirewall` enforces fail-closed Google ID token authentication + email allowlist on **every** route (including `/`) and disables `/docs`, `/redoc`, and `/openapi.json`.
   - `contentfirewall-alerts` enforces both Cloud Run IAM (`--no-allow-unauthenticated`) and app-level Google OIDC invoker verification.
@@ -40,6 +42,7 @@ contentfirewall/
 │   ├── channels.py           # Decoupled FCM & Webhook publish channels
 │   ├── alerts.py             # Immediate evaluation + 30d archive backfill & Cloud Tasks
 │   ├── alerts_service.py     # IAM + OIDC-protected FastAPI alerts worker
+│   ├── metrics.py            # Structured JSON latency metrics & percentile helpers
 │   ├── fcm.py                # Keyless ADC FCM HTTP v1 client
 │   ├── web.py                # Fail-closed Google ID token FastAPI streaming API
 │   ├── auth.py               # Google ID token & OIDC invoker verification
@@ -213,11 +216,39 @@ python test_deployed_service.py
 python test_deployed_service.py --token <GOOGLE_ID_TOKEN>
 ```
 
+## Metrics & Observability
+
+Content Firewall records timing metrics for **feed fetching**, **decision evaluation**, and **summarization** across all pipelines:
+
+- **Structured Cloud Logging (`jsonPayload.metricEvent`)**:
+  - `relay_feeds` — `feedFetchMs`, `feedFetchStats` (`avgMs`/`p50Ms`/`p95Ms`/`maxMs`), `articleEnrichMs`, `totalMs`
+  - `pubsub_article_decision` — `feedFetchMs`, `decisionMs`, `summaryMs`, `summaryStats`, `totalMs`
+  - `evaluate_user_alerts` — `feedFetchMs`, `archiveFetchMs`, `decision`, `summary`, `totalMs`
+  - `feed_stream` — `feedFetchMs`, `articleFetch`, `decision`, `summary`, action counts, `totalMs`
+- **Firestore**: Stored on `users/{uid}.alertState.lastMetrics`, `users/{uid}/alerts/{alertId}.metrics`, and `ingested_articles/{id}.feedFetchMs`.
+- **Android Diagnostics UI**: Enable **Show diagnostics** in Settings to view `feed · article · decision · summary` timings on each article card.
+
+Query live metrics in **Cloud Console → Logging → Logs Explorer** with:
+
+```text
+resource.type="cloud_run_revision"
+resource.labels.service_name=("contentfirewall" OR "contentfirewall-alerts")
+jsonPayload.metricEvent:*
+```
+
+Or from the CLI:
+
+```bash
+gcloud logging read 'resource.type="cloud_run_revision" AND jsonPayload.metricEvent:*' \
+  --project=<GCP_PROJECT> --limit=25 \
+  --format='table(timestamp,resource.labels.service_name,jsonPayload.metricEvent,jsonPayload.feedFetchMs,jsonPayload.decisionMs,jsonPayload.decision.avgMs,jsonPayload.summaryMs,jsonPayload.summary.avgMs,jsonPayload.totalMs)'
+```
+
 ## Testing
 
 ```bash
 # Backend unit tests
-python -m pytest tests/test_acl.py tests/test_extract_gov_guard.py tests/test_event_bus.py tests/test_relay_and_channels.py tests/test_decisions.py tests/test_alerts.py tests/test_auth_hardening.py tests/test_multi_feed.py tests/test_fcm.py tests/test_firestore_prefs.py tests/test_cloud_config.py
+python -m pytest tests/test_metrics.py tests/test_acl.py tests/test_extract_gov_guard.py tests/test_event_bus.py tests/test_relay_and_channels.py tests/test_decisions.py tests/test_alerts.py tests/test_auth_hardening.py tests/test_multi_feed.py tests/test_fcm.py tests/test_firestore_prefs.py tests/test_cloud_config.py
 
 # Android unit tests
 ./gradlew :app:testDebugUnitTest

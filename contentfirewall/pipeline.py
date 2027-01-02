@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
-from . import acl, decisions, extract, feed, gemini, openai_provider, sentiment
+from . import acl, decisions, extract, feed, gemini, metrics, openai_provider, sentiment
 from .cache import ArticleCache, SessionArticleCache
 from .extract import Article
 from .sentiment import OllamaError
@@ -33,15 +33,15 @@ def _article_text(link: str, cache: ArticleCache | SessionArticleCache | None) -
     start = time.perf_counter()
     if isinstance(cache, SessionArticleCache):
         hit, article = cache.get_or_fetch(link, extract.fetch_article)
-        return article, round((time.perf_counter() - start) * 1000), hit
+        return article, metrics.elapsed_ms(start), hit
     if cache:
         hit, article = cache.get(link)
         if hit:
-            return article, round((time.perf_counter() - start) * 1000), True
+            return article, metrics.elapsed_ms(start), True
     article = extract.fetch_article(link)
     if cache:
         cache.put(link, article)
-    return article, round((time.perf_counter() - start) * 1000), False
+    return article, metrics.elapsed_ms(start), False
 
 
 def _strip_tags(s: str) -> str:
@@ -72,16 +72,35 @@ def analyze_feed(
         raise ValueError(f"Unknown provider: {provider}")
     default_models = {"ollama": sentiment.DEFAULT_MODEL, "gemini": gemini.DEFAULT_MODEL, "openai": openai_provider.DEFAULT_MODEL}
     model = model or default_models[provider]
+
+    total_start = time.perf_counter()
+    feed_start = time.perf_counter()
     entries = (
         feed.fetch_merged_entries(feed_sources, limit, offset)
         if feed_sources is not None
         else feed.fetch_entries(feed_url, limit, offset)
     )
+    feed_fetch_ms = metrics.elapsed_ms(feed_start)
 
     use_acl = filtering_rules is not None or default_rule_action is not None
     enabled_rules = [r for r in (filtering_rules or []) if r.get("enabled", True)]
     resolved_default = acl.normalize_default_rule_action(default_rule_action) if use_acl else acl.DEFAULT_RULE_ACTION
     source_name_to_url = {name: url for name, url in (feed_sources or [])}
+
+    article_fetch_durations: list[int | None] = []
+    decision_durations: list[int | None] = []
+    summary_durations: list[int | None] = []
+    action_counts = {"allow": 0, "deny": 0, "alert": 0}
+
+    def _record_and_attach(item: dict) -> dict:
+        item["feed_fetch_ms"] = feed_fetch_ms
+        article_fetch_durations.append(item.get("fetch_ms"))
+        decision_durations.append(item.get("decision_ms"))
+        summary_durations.append(item.get("summary_ms"))
+        act = item.get("filter_action")
+        if act in action_counts:
+            action_counts[act] += 1
+        return item
 
     pool = ThreadPoolExecutor(max_workers=FETCH_WORKERS if provider == "ollama" else GEMINI_WORKERS)
     try:
@@ -104,35 +123,52 @@ def analyze_feed(
                     for entry in entries
                 ]
                 for future in as_completed(futures):
-                    yield future.result()
+                    yield _record_and_attach(future.result())
             else:
                 futures = [pool.submit(_article_text, entry.link, cache) for entry in entries]
                 for entry, future in zip(entries, futures):
                     article, fetch_ms, cached = future.result()
-                    yield _analyze_entry_with_filtering_rules(
-                        entry,
-                        model,
-                        ollama_url,
-                        hint,
-                        cache,
-                        provider,
-                        enabled_rules,
-                        resolved_default,
-                        source_name_to_url,
-                        feed_id_to_url or {},
-                        prefetched=(article, fetch_ms, cached),
+                    yield _record_and_attach(
+                        _analyze_entry_with_filtering_rules(
+                            entry,
+                            model,
+                            ollama_url,
+                            hint,
+                            cache,
+                            provider,
+                            enabled_rules,
+                            resolved_default,
+                            source_name_to_url,
+                            feed_id_to_url or {},
+                            prefetched=(article, fetch_ms, cached),
+                        )
                     )
         elif provider in ("gemini", "openai"):
             futures = [pool.submit(_analyze_cloud_entry, entry, model, hint, cache, provider) for entry in entries]
             for future in as_completed(futures):
-                yield future.result()
+                yield _record_and_attach(future.result())
         else:
             futures = [pool.submit(_article_text, entry.link, cache) for entry in entries]
             for entry, future in zip(entries, futures):
                 article, fetch_ms, cached = future.result()
-                yield _analyze_entry(entry, article, model, ollama_url, hint, fetch_ms, cached)
+                yield _record_and_attach(_analyze_entry(entry, article, model, ollama_url, hint, fetch_ms, cached))
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+        metrics.emit_metric_log(
+            "feed_stream",
+            {
+                "provider": provider,
+                "model": model,
+                "feedCount": len(feed_sources) if feed_sources is not None else 1,
+                "articleCount": len(article_fetch_durations),
+                "feedFetchMs": feed_fetch_ms,
+                "articleFetch": metrics.summarize_durations(article_fetch_durations),
+                "decision": metrics.summarize_durations(decision_durations),
+                "summary": metrics.summarize_durations(summary_durations),
+                "actions": action_counts,
+                "totalMs": metrics.elapsed_ms(total_start),
+            },
+        )
 
 
 def _prepare_entry(
@@ -158,8 +194,11 @@ def _prepare_entry(
         "matched_rule_priority": None,
         "matched_rule_name": None,
         "error": None,
+        "feed_fetch_ms": None,
         "fetch_ms": fetch_ms,
         "cached": cached,
+        "decision_ms": None,
+        "summary_ms": None,
         "llm_ms": None,
     }
     if article:
@@ -207,26 +246,31 @@ def _analyze_entry_with_filtering_rules(
     try:
         # Fast path: no explicit rules apply -> terminal default rule decides immediately
         if not applicable_rules:
+            dec_start = time.perf_counter()
             verdict = acl.evaluate_filtering_acl([], {}, default_action=default_action, inbox_threshold=None)
+            result["decision_ms"] = metrics.elapsed_ms(dec_start)
             _apply_verdict_metadata(result, verdict)
             if verdict["action"] == "deny":
                 result["matches"] = False
                 result["rationale"] = "Blocked by Default rule (DENY)"
-                result["llm_ms"] = round((time.perf_counter() - start) * 1000)
+                result["llm_ms"] = metrics.elapsed_ms(start)
                 return result
 
+            sum_start = time.perf_counter()
             if provider in ("gemini", "openai"):
                 adapter = gemini if provider == "gemini" else openai_provider
                 result.update(adapter.analyze(text, model, hint))
             else:
                 result.update(sentiment.analyze(text, model, ollama_url, hint))
+            result["summary_ms"] = metrics.elapsed_ms(sum_start)
             if not hint:
                 result["matches"] = True
-            result["llm_ms"] = round((time.perf_counter() - start) * 1000)
+            result["llm_ms"] = metrics.elapsed_ms(start)
             return result
 
         # OpenAI provider: evaluate ALL applicable rules in one fast gpt-6-luna Decisions API call
         if provider == "openai":
+            dec_start = time.perf_counter()
             batch = decisions.evaluate_article_for_rules(
                 text,
                 [(r["id"], r["prompt"]) for r in applicable_rules],
@@ -237,6 +281,7 @@ def _analyze_entry_with_filtering_rules(
                 default_action=default_action,
                 inbox_threshold=None,
             )
+            result["decision_ms"] = metrics.elapsed_ms(dec_start)
             _apply_verdict_metadata(result, verdict)
             result["sentiment"] = batch.get("sentiment")
             result["score"] = batch.get("score")
@@ -244,22 +289,24 @@ def _analyze_entry_with_filtering_rules(
             if verdict["action"] == "deny":
                 result["matches"] = False
                 result["rationale"] = f"Blocked by {_format_rule_label(verdict.get('rule'))} (DENY)"
-                result["llm_ms"] = round((time.perf_counter() - start) * 1000)
+                result["llm_ms"] = metrics.elapsed_ms(start)
                 return result
 
             # Article passed (allow or alert): generate summary/rationale and apply optional search hint
+            sum_start = time.perf_counter()
             analysis = openai_provider.analyze(text, model, hint)
+            result["summary_ms"] = metrics.elapsed_ms(sum_start)
             result.update(analysis)
             _apply_verdict_metadata(result, verdict)
             if not hint:
                 result["matches"] = True
-            result["llm_ms"] = round((time.perf_counter() - start) * 1000)
+            result["llm_ms"] = metrics.elapsed_ms(start)
             return result
 
         # Non-OpenAI providers (gemini / ollama): evaluate sequentially in priority order (first-match-wins)
+        dec_start = time.perf_counter()
         rule_scores: dict[str, dict[str, Any]] = {}
         last_analysis: dict[str, Any] | None = None
-        matched_early = False
         for rule in applicable_rules:
             if provider == "gemini":
                 res = gemini.analyze(text, model, rule["prompt"])
@@ -273,7 +320,6 @@ def _analyze_entry_with_filtering_rules(
                 "urgencyScore": None,
             }
             if is_rule_match:
-                matched_early = True
                 break
 
         verdict = acl.evaluate_filtering_acl(
@@ -282,6 +328,7 @@ def _analyze_entry_with_filtering_rules(
             default_action=default_action,
             inbox_threshold=None,
         )
+        result["decision_ms"] = metrics.elapsed_ms(dec_start)
         _apply_verdict_metadata(result, verdict)
 
         if verdict["action"] == "deny":
@@ -290,28 +337,33 @@ def _analyze_entry_with_filtering_rules(
                 result["score"] = last_analysis.get("score")
             result["matches"] = False
             result["rationale"] = f"Blocked by {_format_rule_label(verdict.get('rule'))} (DENY)"
-            result["llm_ms"] = round((time.perf_counter() - start) * 1000)
+            result["llm_ms"] = metrics.elapsed_ms(start)
             return result
 
         if hint:
+            sum_start = time.perf_counter()
             if provider == "gemini":
                 result.update(gemini.analyze(text, model, hint))
             else:
                 result.update(sentiment.analyze(text, model, ollama_url, hint))
+            result["summary_ms"] = metrics.elapsed_ms(sum_start)
         elif last_analysis:
             result.update(last_analysis)
+            result["summary_ms"] = 0
             result["matches"] = True
         else:
+            sum_start = time.perf_counter()
             if provider == "gemini":
                 result.update(gemini.analyze(text, model, None))
             else:
                 result.update(sentiment.analyze(text, model, ollama_url, None))
+            result["summary_ms"] = metrics.elapsed_ms(sum_start)
             result["matches"] = True
         _apply_verdict_metadata(result, verdict)
     except (decisions.DecisionError, gemini.GeminiError, openai_provider.OpenAIError, OllamaError) as exc:
         result["error"] = str(exc)
 
-    result["llm_ms"] = round((time.perf_counter() - start) * 1000)
+    result["llm_ms"] = metrics.elapsed_ms(start)
     return result
 
 
@@ -324,7 +376,9 @@ def _analyze_cloud_entry(entry: feed.Entry, model: str, hint: str | None, cache:
         result.update(adapter.analyze(text, model, hint))
     except (gemini.GeminiError, openai_provider.OpenAIError) as exc:
         result["error"] = str(exc)
-    result["llm_ms"] = round((time.perf_counter() - start) * 1000)
+    elapsed = metrics.elapsed_ms(start)
+    result["summary_ms"] = elapsed
+    result["llm_ms"] = elapsed
     return result
 
 
@@ -343,5 +397,7 @@ def _analyze_entry(
         result.update(sentiment.analyze(text, model, ollama_url, hint))
     except OllamaError as e:
         result["error"] = str(e)
-    result["llm_ms"] = round((time.perf_counter() - start) * 1000)
+    elapsed = metrics.elapsed_ms(start)
+    result["summary_ms"] = elapsed
+    result["llm_ms"] = elapsed
     return result

@@ -7,13 +7,14 @@ import json
 import logging
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 import requests
 
-from . import acl, channels, decisions, event_bus, fcm, feed, firestore_db, pipeline, sentiment
+from . import acl, channels, decisions, event_bus, fcm, feed, firestore_db, metrics, pipeline, sentiment
 from .cache import ArticleCache, SessionArticleCache
 from .cloud_config import get_cloud_config
 
@@ -231,12 +232,15 @@ def _evaluate_entry_with_decision_model(
 ) -> dict:
     article, fetch_ms, cached = pipeline._article_text(entry.link, cache)
     result, text = pipeline._prepare_entry(entry, article, fetch_ms, cached)
+    total_start = time.perf_counter()
     try:
+        dec_start = time.perf_counter()
         dec = decisions.evaluate_article_decision(
             text,
             alert_prompt,
             model=decision_model,
         )
+        result["decision_ms"] = metrics.elapsed_ms(dec_start)
         prob = float(dec["matchProbability"])
         urgency = str(dec.get("urgency") or "medium")
         result["matchProbability"] = prob
@@ -257,12 +261,14 @@ def _evaluate_entry_with_decision_model(
             result["matches"] = False
 
         if result["matches"]:
+            sum_start = time.perf_counter()
             summary = decisions.summarize_alert_match(
                 text,
                 entry.title,
                 alert_prompt,
                 model=summary_model,
             )
+            result["summary_ms"] = metrics.elapsed_ms(sum_start)
             if not summary:
                 snippet = pipeline._strip_tags(entry.summary or "")
                 summary = snippet[:240] if snippet else entry.title
@@ -270,6 +276,7 @@ def _evaluate_entry_with_decision_model(
             result["rationale"] = f"Match confidence {round(prob * 100)}% \u00b7 Urgency: {urgency}"
     except decisions.DecisionError as exc:
         result["error"] = str(exc)
+    result["llm_ms"] = metrics.elapsed_ms(total_start)
     return result
 
 
@@ -331,7 +338,9 @@ def _evaluate_entry_with_acl_decisions(
 
     article, fetch_ms, cached = pipeline._article_text(entry.link, cache)
     result, text = pipeline._prepare_entry(entry, article, fetch_ms, cached)
+    total_start = time.perf_counter()
     try:
+        dec_start = time.perf_counter()
         if rules:
             batch = decisions.evaluate_article_for_rules(
                 text,
@@ -354,6 +363,7 @@ def _evaluate_entry_with_acl_decisions(
             default_action=default_action,
             inbox_threshold=inbox_threshold,
         )
+        result["decision_ms"] = metrics.elapsed_ms(dec_start)
         matched_rule = verdict.get("rule")
         prob = float(verdict.get("matchProbability", 0.0))
         urgency = str(verdict.get("urgency") or "medium")
@@ -370,12 +380,14 @@ def _evaluate_entry_with_acl_decisions(
 
         if result["matches"] and matched_rule is not None:
             summary_prompt = matched_rule.get("prompt") or "breaking news alert"
+            sum_start = time.perf_counter()
             summary = decisions.summarize_alert_match(
                 text,
                 entry.title,
                 summary_prompt,
                 model=summary_model,
             )
+            result["summary_ms"] = metrics.elapsed_ms(sum_start)
             if not summary:
                 snippet = pipeline._strip_tags(entry.summary or "")
                 summary = snippet[:240] if snippet else entry.title
@@ -389,6 +401,7 @@ def _evaluate_entry_with_acl_decisions(
                 )
     except decisions.DecisionError as exc:
         result["error"] = str(exc)
+    result["llm_ms"] = metrics.elapsed_ms(total_start)
     return result
 
 
@@ -443,6 +456,7 @@ def evaluate_user_alerts(
     bus: event_bus.EventBus | None = None,
 ) -> dict:
     """Pull RSS feeds (and 30d archive) for a user, run ACL alert filter, persist alerts, and dispatch channels."""
+    total_start = time.perf_counter()
     prefs = firestore_db.get_user_preferences(user_id, client=db_client)
     resolved_push_threshold = (
         push_threshold
@@ -496,17 +510,22 @@ def evaluate_user_alerts(
         prefs.get("region"),
         prefs.get("customFeeds"),
     )
+    feed_fetch_start = time.perf_counter()
     entries = feed.fetch_merged_entries(sources, limit=scan_limit, offset=0)
+    feed_fetch_ms = metrics.elapsed_ms(feed_fetch_start)
 
     # Retroactive 30-day backfill: merge retained articles from Firestore archive for the user's feeds
     source_urls = {url for _, url in sources}
     seen_links = {entry.link.strip() for entry in entries if entry.link}
+    archive_fetch_ms = 0
     if len(entries) < scan_limit and source_urls:
+        archive_start = time.perf_counter()
         archived = firestore_db.list_recent_ingested_articles(
             source_urls,
             limit=scan_limit - len(entries),
             client=db_client,
         )
+        archive_fetch_ms = metrics.elapsed_ms(archive_start)
         for doc in archived:
             arch_link = str(doc.get("link") or "").strip()
             if not arch_link or arch_link in seen_links:
@@ -624,6 +643,12 @@ def evaluate_user_alerts(
             "urgencyScore": result.get("urgencyScore"),
             "deliveryTier": delivery_tier,
             "decisionModel": result.get("decisionModel"),
+            "metrics": {
+                "feedFetchMs": feed_fetch_ms,
+                "articleFetchMs": result.get("fetch_ms"),
+                "decisionMs": result.get("decision_ms"),
+                "summaryMs": result.get("summary_ms"),
+            },
             "read": False,
             "pushStatus": initial_push_status,
         }
@@ -713,7 +738,16 @@ def evaluate_user_alerts(
             except Exception as exc:
                 logger.warning("Direct webhook delivery failed for user=%s alert=%s: %s", user_id, eval_id, exc)
 
+    run_metrics = {
+        "feedFetchMs": feed_fetch_ms,
+        "archiveFetchMs": archive_fetch_ms,
+        "articleFetch": metrics.summarize_durations([r.get("fetch_ms") for r in analyzed]),
+        "decision": metrics.summarize_durations([r.get("decision_ms") for r in analyzed]),
+        "summary": metrics.summarize_durations([r.get("summary_ms") for r in analyzed]),
+        "totalMs": metrics.elapsed_ms(total_start),
+    }
     now_iso = datetime.now(timezone.utc).isoformat()
+    used_model_name = decision_model if (decision_enabled and selected_provider == "openai") else resolved_model
     firestore_db.update_user_alert_state(
         user_id,
         {
@@ -722,15 +756,34 @@ def evaluate_user_alerts(
             "lastEvaluatedCount": len(analyzed),
             "lastMatchedCount": matched_count,
             "lastAlertCount": alerts_created,
-            "decisionModel": decision_model if (decision_enabled and selected_provider == "openai") else resolved_model,
+            "decisionModel": used_model_name,
+            "lastMetrics": run_metrics,
         },
         client=db_client,
+    )
+    metrics.emit_metric_log(
+        "evaluate_user_alerts",
+        {
+            "userId": user_id,
+            "provider": selected_provider,
+            "decisionModel": used_model_name,
+            "feedCount": len(sources),
+            "evaluated": len(analyzed),
+            "skippedCached": skipped_cached,
+            "matched": matched_count,
+            "alertsCreated": alerts_created,
+            "feedFetchMs": feed_fetch_ms,
+            "archiveFetchMs": archive_fetch_ms,
+            "decision": run_metrics["decision"],
+            "summary": run_metrics["summary"],
+            "totalMs": run_metrics["totalMs"],
+        },
     )
 
     return {
         "userId": user_id,
         "status": "completed",
-        "decisionModel": decision_model if (decision_enabled and selected_provider == "openai") else resolved_model,
+        "decisionModel": used_model_name,
         "evaluated": len(analyzed),
         "skippedCached": skipped_cached,
         "matched": matched_count,
@@ -738,6 +791,7 @@ def evaluate_user_alerts(
         "inboxOnlyAlerts": inbox_only_alerts,
         "notificationsSent": notifications_sent,
         "errors": errors,
+        "metrics": run_metrics,
     }
 
 

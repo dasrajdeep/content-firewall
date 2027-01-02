@@ -350,6 +350,7 @@ def create_alert(user_id: str, alert_data: dict, client: Any = None) -> tuple[di
         "urgencyScore": alert_data.get("urgencyScore"),
         "deliveryTier": str(alert_data.get("deliveryTier") or "push"),
         "decisionModel": alert_data.get("decisionModel"),
+        "metrics": alert_data.get("metrics"),
         "createdAt": now_iso,
         "expiresAt": _expires_at(),
         "read": bool(alert_data.get("read", False)),
@@ -442,6 +443,7 @@ def save_ingested_article(
         "published": str(article_data.get("published") or ""),
         "image": article_data.get("image"),
         "feedUrls": feed_urls,
+        "feedFetchMs": article_data.get("feedFetchMs"),
         "ingestedAt": now_iso,
         "expiresAt": _expires_at(retention_days_override),
     }
